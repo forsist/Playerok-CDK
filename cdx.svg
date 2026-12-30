@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="title">
+<title id="title">Playerok CDX — продажи в Telegram</title>
+<defs>
+ <linearGradient id="bg" x2="1" y2=".3"><stop stop-color="#081222"/><stop offset="1" stop-color="#103844"/></linearGradient>
+ <pattern id="grid" width="26" height="26" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.25" fill="#80ffec" opacity=".19"/></pattern>
+ <linearGradient id="mint" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#b3ffea"/><stop offset="1" stop-color="#21dbc9"/></linearGradient>
+</defs>
+<rect width="1200" height="300" rx="26" fill="url(#bg)"/>
+<rect x="629" y="12" width="550" height="276" rx="18" fill="url(#grid)"/>
+<g font-family="Arial, Helvetica, sans-serif">
+ <text x="60" y="73" font-size="21" font-weight="bold" letter-spacing="5" fill="#62ebd5">TELEGRAM BOT　 /　 V1.0</text>
+ <text x="54" y="175" font-size="92" font-weight="bold" letter-spacing="-4" fill="white">Playerok <tspan fill="url(#mint)">CDX</tspan></text>
+ <text x="60" y="239" font-size="30" fill="#d1e6ed">Управляй продажами из Telegram</text>
+</g>
+<g fill="none" stroke="#61ecd7" stroke-width="3" stroke-dasharray="6 10" stroke-linecap="round">
+ <path d="M651 212Q747 211 794 144T922 153Q980 221 1079 89"/>
+</g>
+<g transform="translate(814 145)" stroke-linejoin="round" stroke-width="4" stroke="#85ffe2">
+ <path fill="#257175" d="M-86-45 0-90 86-45 0 2Z"/>
+ <path fill="#153d4e" d="M-86-45 0 2V101L-86 53Z"/>
+ <path fill="#105960" d="M86-45 0 2V101L86 53Z"/>
+ <path fill="url(#mint)" stroke="none" d="M-57-61 30-15V23L56 9V-29L-29-75Z"/>
+ <path d="m-65 14 33 18m-33-4 18 10" stroke-linecap="round"/>
+</g>
+<g transform="translate(983 59) rotate(-8 70 60)" stroke-linejoin="round" stroke-width="5" stroke="#88ffe4">
+ <path d="M0 50 146 0 99 128 61 85 34 104 37 69Z" fill="#1e7879"/>
+ <path d="M0 50 146 0 37 69Z" fill="#bbffef"/>
+ <path d="M146 0 99 128 48 73Z" fill="url(#mint)"/>
+</g>
+<circle cx="929" cy="222" r="32" fill="#75f5d6" stroke="#10313e" stroke-width="6"/>
+<path d="m916 222 9 9 18-20" stroke="#11333e" stroke-width="6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

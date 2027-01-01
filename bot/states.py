@@ -29,7 +29,6 @@ class ReplyWizard(StatesGroup):
 
 class SettingsWizard(StatesGroup):
     waiting_reminder_text = State()
-    waiting_relist_limit = State()
     waiting_branding_text = State()
     waiting_bump_hours = State()
     waiting_bump_timings = State()

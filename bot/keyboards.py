@@ -1,6 +1,6 @@
 import os
 
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from core.database import get_setting
 from core.i18n import t
@@ -41,11 +41,15 @@ def build_main_menu(lang: str = "ru", *, pm=None):
     kb.button(text=t("btn_token", lang), callback_data="auth:start")
     support = os.environ.get("CDX_SUPPORT_URL", "").strip()
     github = os.environ.get("CDX_GITHUB_URL", "").strip()
-    if support.startswith("https://t.me/"):
-        kb.button(text="💬 Поддержка" if lang == "ru" else "💬 Support", url=support)
-    if github.startswith("https://github.com/"):
-        kb.button(text="🐙 GitHub", url=github)
+    if not support.startswith("https://t.me/"):
+        support = "https://t.me/xxxhug0"
+    if not github.startswith("https://github.com/"):
+        github = "https://github.com/forsist/Playerok-CDK"
     kb.adjust(1, 2, 1, 2, 2, 2, 2, 2, 2, 2)
+    kb.row(
+        InlineKeyboardButton(text=t("btn_dev", lang), url=support),
+        InlineKeyboardButton(text="🐙 GitHub", url=github),
+    )
     return kb.as_markup()
 
 

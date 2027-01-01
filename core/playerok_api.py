@@ -2,6 +2,7 @@ import asyncio
 import base64
 from collections import deque
 from datetime import datetime, timezone
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 import json
 import time
@@ -69,6 +70,7 @@ class PlayerokAPI:
     self._plain_operations = set()
     self._deal_locks = [asyncio.Lock() for _ in range(32)]
     self._deals_cache = None
+    self._sales_totals_cache = None
     self.api_errors = deque(maxlen=25)
     self.on_cookies_update = on_cookies_update
 
@@ -376,6 +378,7 @@ class PlayerokAPI:
     self.my_user_id = None
     self._lots_cache = None
     self._deals_cache = None
+    self._sales_totals_cache = None
     self._lots_cache_ts = 0.0
     self.consecutive_failures = 0
     self.connection_state = "healthy"
@@ -1012,7 +1015,8 @@ class PlayerokAPI:
     return deal
 
   async def _fetch_deals_by_statuses(
-      self, statuses: Optional[List[str]] = None, limit: int = 40
+      self, statuses: Optional[List[str]] = None, limit: Optional[int] = 40,
+      *, fields: Optional[str] = None,
   ) -> List[dict]:
     if not self.my_user_id:
       self.my_user_id = (await self.get_account_info())["id"]
@@ -1023,29 +1027,37 @@ class PlayerokAPI:
             pageInfo { endCursor hasNextPage }
           }
         }
-        """.replace("#fields", self._DEAL_FIELDS)
+        """.replace("#fields", fields or self._DEAL_FIELDS)
     flt = {"userId": self.my_user_id, "direction": "OUT"}
     if statuses:
       flt["status"] = statuses
 
     result = {}
-    limit = min(limit, 100)
     cursor = None
-    while len(result) < limit:
-      pagination = {"first": min(24, limit - len(result))}
+    seen_cursors = set()
+    while limit is None or len(result) < limit:
+      pagination = {"first": 24 if limit is None else min(24, limit - len(result))}
       if cursor:
         pagination["after"] = cursor
       data = await self._gql("deals", query, {"pagination": pagination, "filter": flt})
       page = data.get("deals") or {}
-      before = len(result)
+      if limit is None and (not isinstance(page.get("edges"), list)
+                            or "hasNextPage" not in (page.get("pageInfo") or {})):
+        raise RuntimeError("Неполная страница открытых сделок")
       for edge in page.get("edges") or []:
-        node = edge.get("node") or {}
-        if node.get("id") and node.get("direction") == "OUT":
+        node = (edge or {}).get("node") or {}
+        if (node.get("id") and node.get("direction") == "OUT"
+            and (not statuses or node.get("status") in statuses)):
           result[node["id"]] = self._deal(node)
       info = page.get("pageInfo") or {}
       after = info.get("endCursor")
-      if not info.get("hasNextPage") or not after or cursor == after or len(result) == before:
+      if not info.get("hasNextPage"):
         break
+      if not after or after in seen_cursors:
+        if limit is None:
+          raise RuntimeError("Playerok не вернул следующую страницу открытых сделок")
+        break
+      seen_cursors.add(after)
       cursor = after
     return list(result.values())[:limit]
 
@@ -1059,6 +1071,24 @@ class PlayerokAPI:
     result = await self.get_recent_deals(limit=100)
     self._deals_cache = time.monotonic(), result
     return result
+
+  async def sales_totals(self, refresh=False):
+    """Count all open seller deals independently of the 100-row history view."""
+    cache = self._sales_totals_cache
+    if not refresh and cache and time.monotonic() - cache[0] < 30:
+      return cache[1]
+    self._sales_totals_cache = None
+    rows = await self._fetch_deals_by_statuses(
+        ["PAID", "PENDING", "SENT"], limit=None,
+        fields="id status direction quantity { totalMinor } item { price }",
+    )
+    waiting = [row for row in rows if row["status"] == "SENT"]
+    total = sum((Decimal(str(row["price"])) for row in waiting if row["price"] is not None), Decimal(0))
+    if any(row["price"] is None for row in waiting):
+      total = None
+    totals = (len(rows) - len(waiting), len(waiting), total)
+    self._sales_totals_cache = time.monotonic(), totals
+    return totals
 
   async def get_deal_by_id(self, deal_id: str) -> Optional[dict]:
     query = "query deal($id: UUID!) { deal(id: $id) { " + self._DEAL_FIELDS + " } }"
@@ -1221,5 +1251,6 @@ class PlayerokAPI:
         """
     result = await self._gql("updateDeal", query, {"input": {"id": deal_id, "status": status}})
     self._deals_cache = None
+    self._sales_totals_cache = None
     updated = (result or {}).get("updateDeal") or {}
     return updated.get("id") == deal_id and updated.get("status") == status

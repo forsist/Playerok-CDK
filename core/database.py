@@ -27,9 +27,6 @@ DEFAULT_SETTINGS = {
     # Автовыставление
     "auto_relist": "0",
     "relist_expired": "1",
-    "relist_filter_mode": "all",      # all | selected
-    "relist_tariff": "playerok",      # playerok | premium | cheapest
-    "max_relist_cost": "0",
 
     # Автоподтверждение
     "auto_confirm": "0",
@@ -93,6 +90,15 @@ async def init_db():
                 UNIQUE(feature, keyword)
             )
         """)
+        # Older versions used the same rows for inclusions and exclusions.
+        # Preserve a previous inclusion list without turning it into exclusions.
+        await db.execute("""
+            UPDATE keyword_exceptions SET feature='relist_included_legacy'
+            WHERE feature='relist' AND EXISTS (
+                SELECT 1 FROM settings WHERE key='relist_filter_mode' AND value='selected'
+            )
+        """)
+        await db.execute("UPDATE settings SET value='all' WHERE key='relist_filter_mode' AND value='selected'")
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS auto_replies (
@@ -290,9 +296,13 @@ async def get_keyword_list(feature: str) -> list[tuple[int, str]]:
         return await cur.fetchall()
 
 
-async def is_lot_allowed_by_filter(feature: str, filter_mode: str, title: str) -> bool:
+async def is_lot_allowed_by_filter(feature: str, filter_mode: str, title: str, *, connection=None) -> bool:
     title_low = (title or "").lower()
-    items = await get_keyword_list(feature)
+    if connection is None:
+        items = await get_keyword_list(feature)
+    else:
+        cur = await connection.execute("SELECT id, keyword FROM keyword_exceptions WHERE feature=?", (feature,))
+        items = await cur.fetchall()
     matched = False
     for _, raw_kw in items:
         keywords = [k.strip().lower() for k in (raw_kw or "").split(",") if k.strip()]

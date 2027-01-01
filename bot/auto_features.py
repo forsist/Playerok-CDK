@@ -16,11 +16,6 @@ from core.database import (
 from bot.states import FeatureKeywordWizard, SettingsWizard
 
 router = Router()
-RELIST_TARIFFS = {
-    "playerok": ("Как на Playerok", "Для премиум-лотов бот сохраняет «Премиум». Для остальных выбирает самый дешёвый тариф."),
-    "premium": ("Только Премиум", "Бот выставляет все выбранные товары только по тарифу «Премиум»."),
-    "cheapest": ("Самый дешёвый", "Бот выбирает самый дешёвый доступный тариф для всех товаров."),
-}
 
 
 async def _authorized(event):
@@ -73,19 +68,11 @@ async def show_feature_menu(target: types.Message, feature: str, is_edit: bool =
     elif feature == "relist":
         enabled = await get_setting("auto_relist") == "1"
         exp_on = await get_setting("relist_expired") == "1"
-        f_mode = await get_setting("relist_filter_mode")
-        max_cost = await get_setting("max_relist_cost")
-        tariff, explanation = RELIST_TARIFFS.get(await get_setting("relist_tariff"), RELIST_TARIFFS["playerok"])
         kw_list = await get_keyword_list("relist")
-
-        list_label = "🚫 Исключения" if f_mode == "all" else "✅ Включённые"
 
         kb.button(text=f"Статус: {'🟢 Включено' if enabled else '🔴 Выключено'}", callback_data="feat:tog:relist")
         kb.button(text=f"Истекшие: {'🟢 Включено' if exp_on else '🔴 Выключено'}", callback_data="feat:exp:relist")
-        kb.button(text=f"Восстанавливать: {'Все товары' if f_mode == 'all' else 'Указанные товары'}", callback_data="feat:fmode:relist")
-        kb.button(text=f"{list_label} ({len(kw_list)} шт.)", callback_data="feat:kwlist:relist")
-        kb.button(text=f"⭐ Тариф: {tariff}", callback_data="feat:tariff:relist")
-        kb.button(text=f"💰 Лимит цены: {max_cost} ₽ (изменить)", callback_data="set:relist_limit")
+        kb.button(text=f"🚫 Исключения ({len(kw_list)} шт.)", callback_data="feat:kwlist:relist")
         kb.button(text="🔙 В главное меню", callback_data="menu:main")
         kb.adjust(1)
 
@@ -93,12 +80,8 @@ async def show_feature_menu(target: types.Message, feature: str, is_edit: bool =
             f"♻️ <b>Настройка автовыставления</b>\n\n"
             f"🔘 <b>Статус:</b> {'🟢 Включено' if enabled else '🔴 Выключено'}\n"
             f"⌛ <b>Истекшие:</b> {'🟢 Включено' if exp_on else '🔴 Выключено'}\n"
-            f"📦 <b>Восстанавливать:</b> {'Все товары (кроме исключений)' if f_mode == 'all' else 'Только указанные товары'}\n"
-            f"⭐ <b>Тариф:</b> {tariff}\n"
-            f"💰 <b>Лимит за одну публикацию:</b> <code>{escape(max_cost)} ₽</code>\n\n"
-            f"{explanation} При лимите 0 ₽ платная публикация отключена."
-            + ("\n\n⚠️ Добавьте ключевые слова или выберите «Все товары»."
-               if f_mode == "selected" and not kw_list else "")
+            "📦 Бот выставляет заново все товары, кроме исключений.\n\n"
+            "Платные публикации оплачиваются автоматически с баланса Playerok."
         )
 
     else:
@@ -141,30 +124,12 @@ async def cb_feature_toggle(call: types.CallbackQuery):
     await show_feature_menu(call.message, feature, is_edit=True)
 
 
-@router.callback_query(F.data == "feat:tariff:relist")
-async def cb_relist_tariff(call: types.CallbackQuery):
-    current = await get_setting("relist_tariff")
-    kb = InlineKeyboardBuilder()
-    for mode, (title, _) in RELIST_TARIFFS.items():
-        kb.button(text=("✅ " if mode == current else "") + title, callback_data=f"relist:tariff:{mode}")
-    kb.button(text="🔙 Назад", callback_data="feat:relist")
-    kb.adjust(1)
-    await call.answer()
-    await call.message.edit_text(
-        "⭐ <b>Тариф автовыставления</b>\n\n"
-        + "\n\n".join(f"<b>{title}</b>\n{description}" for title, description in RELIST_TARIFFS.values())
-        + "\n\nЛимит цены действует для любого тарифа.",
-        reply_markup=kb.as_markup(), parse_mode="HTML",
-    )
-
-
+# Telegram keeps old keyboards after an update. Reopen the current menu.
+@router.callback_query(F.data.in_({"feat:tariff:relist", "set:relist_limit", "feat:fmode:relist"}))
 @router.callback_query(F.data.startswith("relist:tariff:"))
-async def cb_select_relist_tariff(call: types.CallbackQuery):
-    mode = call.data.split(":")[-1]
-    if mode not in RELIST_TARIFFS:
-        return await call.answer("Неизвестный тариф", show_alert=True)
-    await set_setting("relist_tariff", mode)
-    await call.answer("Тариф сохранён")
+async def cb_old_relist_menu(call: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.answer("Настройки автовыставления обновлены")
     await show_feature_menu(call.message, "relist")
 
 
@@ -175,10 +140,10 @@ async def cb_relist_expired_toggle(call: types.CallbackQuery):
     await show_feature_menu(call.message, "relist", is_edit=True)
 
 
-@router.callback_query(F.data.startswith("feat:fmode:"))
+@router.callback_query(F.data.in_({"feat:fmode:bump", "feat:fmode:confirm"}))
 async def cb_feature_fmode(call: types.CallbackQuery):
     feature = call.data.split(":")[2]
-    key_map = {"bump": "bump_filter_mode", "relist": "relist_filter_mode", "confirm": "confirm_filter_mode"}
+    key_map = {"bump": "bump_filter_mode", "confirm": "confirm_filter_mode"}
     cur = await get_setting(key_map[feature])
     await set_setting(key_map[feature], "selected" if cur == "all" else "all")
     await call.answer("Режим фильтра изменён")
@@ -250,8 +215,8 @@ async def proc_bump_timings(message: types.Message, state: FSMContext):
 async def cb_feature_kwlist(call: types.CallbackQuery, state: FSMContext):
     await state.clear()
     feature = call.data.split(":")[2]
-    key_map = {"bump": "bump_filter_mode", "relist": "relist_filter_mode", "confirm": "confirm_filter_mode"}
-    f_mode = await get_setting(key_map[feature])
+    key_map = {"bump": "bump_filter_mode", "confirm": "confirm_filter_mode"}
+    f_mode = "all" if feature == "relist" else await get_setting(key_map[feature])
     list_title = "🚫 Слова-исключения" if f_mode == "all" else "✅ Включённые слова"
     items = await get_keyword_list(feature)
 
@@ -304,25 +269,3 @@ async def cb_feature_kwdel(call: types.CallbackQuery, state: FSMContext):
         await db.commit()
     await call.answer("🗑 Удалено")
     await cb_feature_kwlist(call.model_copy(update={"data": f"feat:kwlist:{feature}"}), state)
-
-
-@router.callback_query(F.data == "set:relist_limit")
-async def cb_set_relist_limit(call: types.CallbackQuery, state: FSMContext):
-    await state.set_state(SettingsWizard.waiting_relist_limit)
-    kb = InlineKeyboardBuilder()
-    kb.button(text="❌ Отмена", callback_data="feat:relist")
-    await call.message.edit_text(
-        "💰 Введите максимальную стоимость перевыставления в рублях (например <code>0</code> — только бесплатно, или <code>15</code>):",
-        reply_markup=kb.as_markup(),
-        parse_mode="HTML",
-    )
-
-
-@router.message(SettingsWizard.waiting_relist_limit)
-async def proc_relist_limit(message: types.Message, state: FSMContext):
-    value = (message.text or "").strip().replace(",", ".")
-    if not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,2})?", value):
-        return await message.answer("Введите неотрицательную сумму в рублях, например 0 или 15,50.")
-    await set_setting("max_relist_cost", value)
-    await state.clear()
-    await show_feature_menu(message, "relist", is_edit=False)

@@ -192,10 +192,8 @@ async def publication_offers(api, item):
     return offers
 
 
-def _select_offer(offers, item, mode):
-    if mode == "premium" or (mode == "playerok" and item.get("priority") == "PREMIUM"):
-        if "PREMIUM" not in offers:
-            raise PublicationCheckError("Playerok не предложил тариф «Премиум» для этого товара.")
+def _select_offer(offers, item):
+    if item.get("priority") == "PREMIUM" and "PREMIUM" in offers:
         return offers["PREMIUM"]
     return min(offers.values(), key=lambda o: (o.cost, o.kind))
 
@@ -281,16 +279,12 @@ class RelistQueue:
         delay = min(180, 10 * (2 ** min(job["attempts"], 5))) if job["deal_id"] else 180
         await self._record(job, "waiting", reason, delay)
 
-    async def _reserve(self, job, cost, tariff_mode, item):
+    async def _reserve(self, job, item):
         """Commit before the mutation. A crash or timeout must never cause another debit."""
         async with aiosqlite.connect(db.DB_PATH) as conn:
             await conn.execute("BEGIN IMMEDIATE")
-            cur = await conn.execute("SELECT value FROM settings WHERE key='max_relist_cost'")
-            limit = _money((await cur.fetchone() or ("0",))[0])
-            if limit is None or cost > limit:
-                return False
-            cur = await conn.execute("SELECT value FROM settings WHERE key='relist_tariff'")
-            if (await cur.fetchone() or ("playerok",))[0] != tariff_mode:
+            title = item.get("name") or job["title"]
+            if not await db.is_lot_allowed_by_filter("relist", "all", title, connection=conn):
                 return False
             cur = await conn.execute("""
                 UPDATE relist_queue SET state='sending', retry_at=?, lot_id=?
@@ -324,11 +318,9 @@ class RelistQueue:
             return await self._record(job, "skipped")
 
         title = item.get("name") or job["title"]
-        mode = await db.get_setting("relist_filter_mode")
-        if not await db.is_lot_allowed_by_filter("relist", mode, title):
+        if not await db.is_lot_allowed_by_filter("relist", "all", title):
             return await self._record(job, "skipped" if did else "waiting", delay=180)
         check_availability(item)
-        tariff_mode = await db.get_setting("relist_tariff")
         offers = await publication_offers(self.api, item)
         if did:
             deal = await _check("Проверка продажи", _fresh_sale(self.api, did))
@@ -340,18 +332,8 @@ class RelistQueue:
                 return await self._record(job, "skipped")
             # Priority may have been reset on the sold listing, but is still
             # present in the sale snapshot.
-            if tariff_mode == "playerok" and deal["item"].get("priority") == "PREMIUM":
+            if deal["item"].get("priority") == "PREMIUM":
                 item = dict(item, priority="PREMIUM")
-        offer = _select_offer(offers, item, tariff_mode)
-        cost = offer.cost
-        limit = _money(await db.get_setting("max_relist_cost"))
-        if limit is None:
-            return await self._wait(job, "Задайте корректный лимит цены в настройках.")
-        if cost > limit:
-            return await self._wait(job, f"Тариф «{offer.label}» стоит {cost} ₽, что выше лимита "
-                                    f"{limit} ₽. Измените лимит в разделе «Автовыставление».")
-
-        if did:
             async with aiosqlite.connect(db.DB_PATH) as conn:
                 cur = await conn.execute(
                     "SELECT status, has_complaint FROM tracked_deals WHERE deal_id=?", (did,)
@@ -363,9 +345,10 @@ class RelistQueue:
             rule = await db.find_matching_delivery_rule(title)
             if rule and rule["mode"] == "multi" and not rule["stock_count"]:
                 return await self._wait(job, "В автовыдаче закончился товар. Пополните остаток.")
-        if offer != _select_offer(await publication_offers(self.api, item), item, tariff_mode):
+        offer = _select_offer(offers, item)
+        if offer != _select_offer(await publication_offers(self.api, item), item):
             return await self._wait(job, "Тариф изменился. Перепроверю стоимость позже.")
-        if not await self._reserve(job, cost, tariff_mode, item):
+        if not await self._reserve(job, item):
             return
         try:
             ok = await self.api.publish_item(lid, priority_status_id=offer.priority_id)
@@ -374,7 +357,7 @@ class RelistQueue:
             ok = False
         if not ok:
             return await self._record(job, "review", _UNCERTAIN, expected="sending")
-        await self._record(job, "done", f"Товар выставлен заново за {cost} ₽. Тариф «{offer.label}».",
+        await self._record(job, "done", f"Товар выставлен заново за {offer.cost} ₽ ({offer.label}).",
                            expected="sending")
         await self.pm.trigger("on_lot_relisted", lot_id=lid, title=title)
 

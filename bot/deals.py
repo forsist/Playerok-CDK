@@ -63,14 +63,19 @@ async def show_list(message, api, page=0, *, edit=True, refresh=False):
     pages = max(1, (len(sales) + PER_PAGE - 1) // PER_PAGE)
     page = max(0, min(page, pages - 1))
     start = page * PER_PAGE
-    waiting = [d for d in sales if d.get("status") == "SENT"]
-    paid = sum(d.get("status") in ("PAID", "PENDING") for d in sales)
-    total = sum(d.get("price") or 0 for d in waiting)
+    try:
+        paid, waiting, total = await api.sales_totals(refresh=refresh)
+        amount = f" на {total:.2f} ₽" if total is not None else " · сумма недоступна"
+    except Exception as exc:
+        # A partial page of history is not a substitute for the full count.
+        logging.warning("Не удалось подсчитать открытые сделки (%s)", type(exc).__name__)
+        paid = waiting = "нет данных"
+        amount = ""
     text = (
         f"📦 <b>Сделки</b>   ·   {page+1}/{pages}\n\n"
         f"Последние продажи · <b>{len(sales)}</b>\n"
         f"💰 К отправке · {paid}\n"
-        f"⏳ Ждём покупателя · {len(waiting)} на {total:.2f} ₽\n"
+        f"⏳ Ждём покупателя · {waiting}{amount}\n"
         "✅ Завершено   🛑 Возврат   ⚠️ Спор\n\n"
         "Нажмите на сделку, чтобы открыть её."
     ) if sales else "📦 <b>Сделки</b>\n\nПродаж пока нет."

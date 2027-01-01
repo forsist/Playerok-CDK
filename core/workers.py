@@ -290,6 +290,11 @@ class AutomationWorkers:
       # Unknown ownership: retry on the next poll, never fall back to delivery.
       return
 
+    # Auto-SMM uses its own rules. Check the shared filter before reserving stock
+    # so a failed settings read cannot cause a second delivery on the next poll.
+    confirm_allowed = not smm_handled and await is_lot_allowed_by_filter(
+        "confirm", await get_setting("confirm_filter_mode"), lot_title
+    )
     delivered_ok = False
     if not smm_handled and await get_setting("auto_delivery") == "1":
       rule = await find_matching_delivery_rule(lot_title)
@@ -343,18 +348,19 @@ class AutomationWorkers:
               "before_delivery", deal=deal, data=msg
           )
           await self.api.send_message(chat_id, msg, use_branding=True)
-          try:
-            confirmed = (not (deal.get("props") or {}).get("confirmationRestriction")
-                         and await self.api.confirm_deal_sent(deal_id))
-          except Exception:
-            confirmed = False
           # Delivery itself succeeded. Never send the stock again to retry confirmation.
           delivered_ok = True
-          if not confirmed:
-            await self.notify_admins(
-                "⚠️ Товар отправлен в чат, но статус сделки не подтверждён. Проверьте её вручную.",
-                reply_markup=self._build_deal_kb(deal_id, chat_id), notif_key="notif_deal_status",
-            )
+          if confirm_allowed:
+            try:
+              confirmed = (not (deal.get("props") or {}).get("confirmationRestriction")
+                           and await self.api.confirm_deal_sent(deal_id))
+            except Exception:
+              confirmed = False
+            if not confirmed:
+              await self.notify_admins(
+                  "⚠️ Товар отправлен в чат, но статус сделки не подтверждён. Проверьте её вручную.",
+                  reply_markup=self._build_deal_kb(deal_id, chat_id), notif_key="notif_deal_status",
+              )
           await self.pm.trigger("after_delivery", deal=deal)
 
           header_title = (
@@ -368,6 +374,8 @@ class AutomationWorkers:
               if rule["mode"] == "multi"
               else "\n\nОсталось: ♾"
           )
+          if not confirm_allowed:
+            rem_line += "\nАвтоподтверждение пропущено по фильтру. Отметьте отправку вручную."
 
           await self.notify_admins(
               f"{header_title}\n\n"
@@ -397,30 +405,27 @@ class AutomationWorkers:
               except Exception:
                 pass
 
-    # Для Auto-SMM подтверждение задаётся на карточке.
     if (
-        not smm_handled
+        confirm_allowed
         and not delivered_ok
         and not (deal.get("props") or {}).get("confirmationRestriction")
         and await get_setting("auto_confirm") == "1"
     ):
-      c_mode = await get_setting("confirm_filter_mode")
-      if await is_lot_allowed_by_filter("confirm", c_mode, lot_title):
-        try:
-          if not await self.api.confirm_deal_sent(deal_id):
-            raise RuntimeError("Playerok не подтвердил отправку.")
-          await self.notify_admins(
-              f"📦 <b>Автоподтверждение сделки:</b> заказ"
-              f" <code>{deal_id}</code> ({escape(lot_title)}) переведён в"
-              " «Отправлено».",
-              reply_markup=self._build_deal_kb(deal_id, chat_id),
-              notif_key="notif_deal_status",
-          )
-        except Exception:
-          await self.notify_admins(
-              "⚠️ Проверьте статус сделки. Playerok не подтвердил отправку.",
-              reply_markup=self._build_deal_kb(deal_id, chat_id), notif_key="notif_deal_status",
-          )
+      try:
+        if not await self.api.confirm_deal_sent(deal_id):
+          raise RuntimeError("Playerok не подтвердил отправку.")
+        await self.notify_admins(
+            f"📦 <b>Автоподтверждение сделки:</b> заказ"
+            f" <code>{deal_id}</code> ({escape(lot_title)}) переведён в"
+            " «Отправлено».",
+            reply_markup=self._build_deal_kb(deal_id, chat_id),
+            notif_key="notif_deal_status",
+        )
+      except Exception:
+        await self.notify_admins(
+            "⚠️ Проверьте статус сделки. Playerok не подтвердил отправку.",
+            reply_markup=self._build_deal_kb(deal_id, chat_id), notif_key="notif_deal_status",
+        )
 
     async with aiosqlite.connect(DB_PATH) as db:
       await db.execute(

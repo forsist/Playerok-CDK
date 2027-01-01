@@ -56,7 +56,7 @@ async def cmd_diag(message: types.Message, state: FSMContext, api, pm, cfg: dict
 
     db_size = round(os.path.getsize(DB_PATH) / 1024, 1) if os.path.exists(DB_PATH) else 0
     await message.answer(
-        f"🩺 <b>Диагностика Playerok CDX v1.1.3</b>\n\n"
+        f"🩺 <b>Диагностика Playerok CDX v1.1.4</b>\n\n"
         f"⏱ <b>Аптайм бота:</b> <code>{hrs}ч {mins}м {secs}с</code>\n"
         f"🐍 <b>Python:</b> <code>{platform.python_version()}</code> ({platform.system()})\n"
         f"🌐 <b>API Playerok:</b> {api_status}\n"

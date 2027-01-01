@@ -227,11 +227,22 @@ async def cb_feature_kwlist(call: types.CallbackQuery, state: FSMContext):
     kb.button(text="🔙 Назад", callback_data=f"feat:{feature}")
     kb.adjust(1)
 
-    desc = (
-        "Товары, содержащие эти слова в названии, будут <b>пропускаться</b>."
-        if f_mode == "all"
-        else "Обрабатываться будут <b>только</b> товары, содержащие эти слова в названии."
-    )
+    if feature == "confirm":
+        desc = (
+            "Если в названии есть слово или фраза из списка, отправку нужно отметить вручную."
+            if f_mode == "all"
+            else "Бот отметит отправку только для лотов, в названии которых есть слово или фраза из списка."
+        )
+        desc += (
+            "\n\nФильтр влияет только на статус «Отправлено». Автовыдача продолжит работать по своим правилам."
+            "\nДля Auto-SMM подтверждение настраивается в карточке."
+        )
+    else:
+        desc = (
+            "Товары, содержащие эти слова в названии, будут <b>пропускаться</b>."
+            if f_mode == "all"
+            else "Обрабатываться будут <b>только</b> товары, содержащие эти слова в названии."
+        )
     await call.message.edit_text(f"<b>{list_title}</b>\n\n{desc}", reply_markup=kb.as_markup(), parse_mode="HTML")
 
 
@@ -242,7 +253,13 @@ async def cb_feature_kwadd(call: types.CallbackQuery, state: FSMContext):
     await state.set_state(FeatureKeywordWizard.waiting_keyword)
     kb = InlineKeyboardBuilder()
     kb.button(text="❌ Отмена", callback_data=f"feat:kwlist:{feature}")
-    await call.message.edit_text("✏️ Введите ключевое слово из названия лота:", reply_markup=kb.as_markup())
+    prompt = "✏️ Введите ключевое слово из названия лота:"
+    if feature == "confirm":
+        prompt = (
+            "✏️ Введите слова или фразы из названия лота. Разделяйте их запятыми или переносами строк. "
+            "Регистр не важен."
+        )
+    await call.message.edit_text(prompt, reply_markup=kb.as_markup())
 
 
 @router.message(FeatureKeywordWizard.waiting_keyword)

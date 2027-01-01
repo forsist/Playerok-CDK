@@ -297,18 +297,24 @@ async def get_keyword_list(feature: str) -> list[tuple[int, str]]:
 
 
 async def is_lot_allowed_by_filter(feature: str, filter_mode: str, title: str, *, connection=None) -> bool:
-    title_low = (title or "").lower()
+    def normalize(text: str) -> str:
+        if feature == "confirm":
+            return " ".join(text.casefold().split())
+        return text.lower()
+
+    title_low = normalize(title or "")
     if connection is None:
         items = await get_keyword_list(feature)
     else:
         cur = await connection.execute("SELECT id, keyword FROM keyword_exceptions WHERE feature=?", (feature,))
         items = await cur.fetchall()
-    matched = False
     for _, raw_kw in items:
-        keywords = [k.strip().lower() for k in (raw_kw or "").split(",") if k.strip()]
-        if any(k in title_low for k in keywords):
-            matched = True
-            break
-    if filter_mode == "all":
-        return not matched
-    return matched
+        words = raw_kw or ""
+        if feature == "confirm":
+            # Telegram may have saved several lines as a single list entry.
+            words = words.replace("\n", ",")
+        for word in words.split(","):
+            keyword = normalize(word.strip())
+            if keyword and keyword in title_low:
+                return filter_mode != "all"
+    return filter_mode == "all"

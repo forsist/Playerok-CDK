@@ -1,4 +1,5 @@
 ﻿import re
+from html import escape
 import aiosqlite
 from aiogram import Router, types, F
 from aiogram.fsm.context import FSMContext
@@ -6,6 +7,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.database import (
     DB_PATH,
+    is_user_authorized,
     get_setting,
     set_setting,
     toggle_setting,
@@ -14,6 +16,15 @@ from core.database import (
 from bot.states import FeatureKeywordWizard, SettingsWizard
 
 router = Router()
+
+
+async def _authorized(event):
+    message = event.message if isinstance(event, types.CallbackQuery) else event
+    return bool(message and message.chat.type == "private" and await is_user_authorized(event.from_user.id))
+
+
+router.callback_query.filter(_authorized)
+router.message.filter(_authorized)
 
 
 async def show_feature_menu(target: types.Message, feature: str, is_edit: bool = True):
@@ -76,7 +87,10 @@ async def show_feature_menu(target: types.Message, feature: str, is_edit: bool =
             f"🔘 <b>Статус:</b> {'🟢 Включено' if enabled else '🔴 Выключено'}\n"
             f"⌛ <b>Истекшие:</b> {'🟢 Включено' if exp_on else '🔴 Выключено'}\n"
             f"📦 <b>Восстанавливать:</b> {'Все товары (кроме исключений)' if f_mode == 'all' else 'Только указанные товары'}\n"
-            f"💰 <b>Макс. стоимость выставления:</b> <code>{max_cost} ₽</code>"
+            f"💰 <b>Лимит за одну публикацию:</b> <code>{escape(max_cost)} ₽</code>\n\n"
+            "Бот выбирает самый дешёвый доступный тариф. При лимите 0 ₽ публикация только бесплатная."
+            + ("\n\n⚠️ Добавьте ключевые слова или выберите «Все товары»."
+               if f_mode == "selected" and not kw_list else "")
         )
 
     else:
@@ -235,14 +249,16 @@ async def cb_feature_kwadd(call: types.CallbackQuery, state: FSMContext):
 async def proc_feature_kwadd(message: types.Message, state: FSMContext):
     data = await state.get_data()
     feature = data["feature"]
-    kw = message.text.strip()
+    kw = (message.text or "").strip()
+    if not kw:
+        return await message.answer("Пришлите непустое ключевое слово.")
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT OR IGNORE INTO keyword_exceptions (feature, keyword) VALUES (?, ?)", (feature, kw))
         await db.commit()
     await state.clear()
     kb = InlineKeyboardBuilder()
     kb.button(text="🔙 К списку слов", callback_data=f"feat:kwlist:{feature}")
-    await message.answer(f"✅ Ключевое слово <b>«{kw}»</b> добавлено!", reply_markup=kb.as_markup(), parse_mode="HTML")
+    await message.answer(f"✅ Ключевое слово <b>«{escape(kw)}»</b> добавлено!", reply_markup=kb.as_markup(), parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith("feat:kwdel:"))
@@ -252,8 +268,7 @@ async def cb_feature_kwdel(call: types.CallbackQuery, state: FSMContext):
         await db.execute("DELETE FROM keyword_exceptions WHERE id = ?", (int(kw_id),))
         await db.commit()
     await call.answer("🗑 Удалено")
-    call.data = f"feat:kwlist:{feature}"
-    await cb_feature_kwlist(call, state)
+    await cb_feature_kwlist(call.model_copy(update={"data": f"feat:kwlist:{feature}"}), state)
 
 
 @router.callback_query(F.data == "set:relist_limit")
@@ -270,6 +285,9 @@ async def cb_set_relist_limit(call: types.CallbackQuery, state: FSMContext):
 
 @router.message(SettingsWizard.waiting_relist_limit)
 async def proc_relist_limit(message: types.Message, state: FSMContext):
-    await set_setting("max_relist_cost", message.text.strip().replace(",", "."))
+    value = (message.text or "").strip().replace(",", ".")
+    if not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,2})?", value):
+        return await message.answer("Введите неотрицательную сумму в рублях, например 0 или 15,50.")
+    await set_setting("max_relist_cost", value)
     await state.clear()
     await show_feature_menu(message, "relist", is_edit=False)

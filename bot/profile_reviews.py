@@ -1,4 +1,5 @@
-﻿import aiosqlite
+﻿from html import escape
+import aiosqlite
 from aiogram import Router, types, F
 from aiogram.fsm.context import FSMContext
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -6,8 +7,10 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from core.database import DB_PATH, is_user_authorized
 from core.utils import format_reg_date
 from bot.states import LoginState
+from bot.deals import router as deals_router
 
 router = Router()
+router.include_router(deals_router)
 REVIEWS_PER_PAGE = 10
 
 
@@ -47,7 +50,7 @@ async def render_profile(target: types.Message, api, is_edit: bool = False):
         f"└ ⏳ <b>Ожидает поступления:</b> {frozen:g}₽\n\n"
         f"💵 <b>Выручка за время работы бота:</b> {revenue:.2f}₽\n"
         f"🔥 <b>Самый популярный товар:</b>\n"
-        f"<blockquote>{top_item}</blockquote>\n\n"
+        f"<blockquote>{escape(top_item)}</blockquote>\n\n"
         f"📅 <b>Дата регистрации:</b> {reg_date}\n\n"
         f"Выберите действие ↓"
     )
@@ -115,33 +118,6 @@ async def bottom_wallet(message: types.Message, state: FSMContext, api):
         )
     except Exception as e:
         await message.answer(f"❌ Ошибка загрузки кошелька: <code>{e}</code>", parse_mode="HTML")
-
-
-@router.message(F.text == "📦 Сделки")
-async def bottom_deals(message: types.Message, state: FSMContext, api):
-    if not await _check_auth(message, state):
-        return
-    try:
-        paid = await api.get_paid_deals()
-        unconfirmed = await api.get_unconfirmed_deals()
-        unconf_sum = sum(float(d.get("price") or 0) for d in unconfirmed)
-
-        lines = [
-            "📦 <b>Активные сделки</b>\n",
-            f"🟡 <b>Ожидают подтверждения покупателем:</b> <b>{len(unconfirmed)} шт.</b> (на сумму <code>{unconf_sum:.2f} ₽</code>)",
-            f"🔵 <b>Оплачены (ожидают выдачи):</b> <b>{len(paid)} шт.</b>\n",
-        ]
-        if unconfirmed:
-            lines.append("<b>Список неподтвержденных:</b>")
-            for d in unconfirmed[:10]:
-                lines.append(
-                    f"• {d['item']['name']} (x{d.get('quantity', 1)}) — "
-                    f"{d['user']['username']} (<code>{d.get('price', 0)} ₽</code>)"
-                )
-
-        await message.answer("\n".join(lines), parse_mode="HTML")
-    except Exception as e:
-        await message.answer(f"❌ Ошибка загрузки сделок: <code>{e}</code>", parse_mode="HTML")
 
 
 async def render_reviews_page(
@@ -212,7 +188,7 @@ async def bottom_reviews(message: types.Message, state: FSMContext, api):
     try:
         await render_reviews_page(message, api, "all", 0, 0, is_edit=False)
     except Exception as e:
-        await message.answer(f"❌ Ошибка загрузки отзывов: <code>{e}</code>", parse_mode="HTML")
+        await message.answer("Не удалось загрузить отзывы. Повторите позже.")
 
 
 @router.callback_query(F.data.startswith("rev:list:"))
@@ -227,21 +203,24 @@ async def cb_rev_list(call: types.CallbackQuery, api):
 @router.callback_query(F.data.startswith("rev:view:"))
 async def cb_rev_view(call: types.CallbackQuery, api):
     rid = call.data.split(":")[2]
-    reviews = await api.get_recent_reviews(limit=100)
+    try:
+        reviews = await api.get_recent_reviews(limit=100)
+    except Exception:
+        return await call.answer("Не удалось получить отзыв. Повторите позже.", show_alert=True)
     r = next((x for x in reviews if str(x.get("id")) == rid), None)
     if not r:
         return await call.answer("Отзыв не найден", show_alert=True)
     stars = "⭐" * int(r.get("rating") or 5)
     author = (r.get("user") or {}).get("username", "Покупатель")
     item_name = (r.get("item") or {}).get("name", "—")
-    rtxt = r.get("text") or "—"
+    rtxt = r.get("text") or "Без текста"
     rdate = (r.get("createdAt") or "—")[:19].replace("T", " ")
     await call.answer()
     await call.message.answer(
-        f"✨ <b>Отзыв от {author}</b>\n\n"
-        f"📦 <b>Товар:</b> {item_name}\n"
+        f"✨ <b>Отзыв от {escape(author)}</b>\n\n"
+        f"📦 <b>Товар:</b> {escape(item_name)}\n"
         f"⭐ <b>Оценка:</b> {stars}\n"
-        f"💬 <b>Текст:</b> {rtxt}\n"
+        f"💬 <b>Текст:</b> {escape(rtxt[:3000])}\n"
         f"📅 <b>Дата:</b> {rdate}",
         parse_mode="HTML",
     )

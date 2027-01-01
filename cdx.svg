@@ -8,7 +8,7 @@
 <rect width="1200" height="300" rx="26" fill="url(#bg)"/>
 <rect x="629" y="12" width="550" height="276" rx="18" fill="url(#grid)"/>
 <g font-family="Arial, Helvetica, sans-serif">
- <text x="60" y="73" font-size="21" font-weight="bold" letter-spacing="5" fill="#62ebd5">TELEGRAM BOT　 /　 V1.0</text>
+ <text x="60" y="73" font-size="21" font-weight="bold" letter-spacing="5" fill="#62ebd5">TELEGRAM BOT　 /　 V1.1</text>
  <text x="54" y="175" font-size="92" font-weight="bold" letter-spacing="-4" fill="white">Playerok <tspan fill="url(#mint)">CDX</tspan></text>
  <text x="60" y="239" font-size="30" fill="#d1e6ed">Управляй продажами из Telegram</text>
 </g>

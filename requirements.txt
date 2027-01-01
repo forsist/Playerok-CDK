@@ -3,5 +3,5 @@ aiohttp>=3.9.5
 aiosqlite>=0.20.0
 aiohttp-socks>=0.9.0
 cryptography
-curl_cffi
+curl_cffi>=0.9.0
 websocket-client

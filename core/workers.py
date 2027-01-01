@@ -6,6 +6,8 @@ from time import monotonic, time
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 import aiosqlite
 from core.playerok_api import PLAYEROK_UNAVAILABLE
+from core.relist import RelistQueue
+from bot.chats import image_callback
 from core.database import (
     DB_PATH,
     find_matching_delivery_rule,
@@ -87,17 +89,18 @@ class AutomationWorkers:
     self._recent_resolutions = {}
     self.last_timing_minute = ""
     self.last_interval_bump_ts = 0.0
-    self.last_expired_check_ts = 0.0
+    self.relist = RelistQueue(api, pm, self.notify_admins, deal_lock=api.deal_lock)
     self.last_smm_confirm_check_ts = 0.0
     self.reported_conn_state = "healthy"
     self.outage_started_ts = 0.0
 
   def _build_deal_kb(self, deal_id: str, chat_id: str):
     kb = InlineKeyboardBuilder()
-    kb.button(text="💬 Написать", callback_data=f"chat:reply:{chat_id}")
-    kb.button(text="📋 Заготовки", callback_data=f"chat:presets:{chat_id}")
+    if chat_id:
+      kb.button(text="💬 Написать", callback_data=f"chat:reply:{chat_id}")
+      kb.button(text="📋 Заготовки", callback_data=f"chat:presets:{chat_id}")
+      kb.button(text="📜 Просмотр чата", callback_data=f"chat:hist:{chat_id}")
     kb.button(text="🧾 Просмотр сделки", callback_data=f"deal:view:{deal_id}")
-    kb.button(text="📜 Просмотр чата", callback_data=f"chat:hist:{chat_id}")
     kb.button(text="🔗 Ссылка", url=f"https://playerok.com/deal/{deal_id}")
     kb.adjust(2, 2, 1)
     return kb.as_markup()
@@ -246,6 +249,188 @@ class AutomationWorkers:
                              (last, now+300, did, now))
             await db.commit()
 
+  async def _process_sale(self, deal):
+    deal_id = deal["id"]
+    async with aiosqlite.connect(DB_PATH) as db:
+      cur = await db.execute(
+          "SELECT 1 FROM sales_history WHERE order_id = ?", (deal_id,)
+      )
+      if await cur.fetchone():
+        return
+
+    # Another administrator may have refunded this deal since the last poll.
+    live = await self.api.get_deal_by_id(deal_id)
+    if not live or live.get("status") != "PAID" or live.get("hasProblem") or live.get("price") is None:
+      return
+    deal = live
+    lot_id = deal["item"]["id"]
+    lot_title = deal["item"]["name"]
+    qty = deal.get("quantity", 1)
+    amount = float(deal.get("price", 0))
+    comm = float(await get_setting("commission_rate"))
+    net_amount = round(amount * (1 - comm), 2)
+    buyer = (deal.get("user") or {}).get("username") or "Покупатель"
+    chat_id = (deal.get("chat") or {}).get("id") or ""
+
+    await self.notify_admins(
+        "📋 <b>Новая сделка</b>\n\n"
+        f"🧾 <b>Сделка:</b> <code>{deal_id}</code>\n"
+        f"👤 <b>Покупатель:</b> {escape(buyer)}\n"
+        f"📦 <b>Товар:</b> {escape(lot_title)}\n"
+        f"💰 <b>Сумма:</b> {amount:g}₽",
+        reply_markup=self._build_deal_kb(deal_id, chat_id),
+        notif_key="notif_new_deal",
+    )
+
+    await self.pm.trigger("on_new_order", deal=deal)
+
+    # Проверяем, перехватывает ли сделку плагин Auto-SMM
+    smm_handled = await _try_auto_smm(self.pm, deal, self.api.send_message, self.notify_admins)
+    if smm_handled is None or (not smm_handled and not chat_id):
+      # Unknown ownership: retry on the next poll, never fall back to delivery.
+      return
+
+    delivered_ok = False
+    if not smm_handled and await get_setting("auto_delivery") == "1":
+      rule = await find_matching_delivery_rule(lot_title)
+      if not rule:
+        await self.notify_admins(
+            "ℹ️ <b>Заказ без автовыдачи:</b>\n"
+            f"Лот: <b>{escape(lot_title)}</b> (x{qty}) — подходящее ключевое"
+            " слово не найдено.",
+            reply_markup=self._build_deal_kb(deal_id, chat_id),
+            notif_key="notif_delivery",
+        )
+      elif not rule["is_active"]:
+        await self.notify_admins(
+            f"⏸ <b>Автовыдача по ключу «{escape(rule['keyword'])}»"
+            " выключена!</b>\n"
+            f"Заказ <code>{deal_id}</code> ({escape(lot_title)}) ожидает ручной"
+            " выдачи.",
+            reply_markup=self._build_deal_kb(deal_id, chat_id),
+            notif_key="notif_delivery",
+        )
+      else:
+        payload_text = None
+        rem_cnt = 0
+
+        if rule["mode"] == "single":
+          payload_text = rule["single_content"]
+        else:
+          items = await pop_rule_stock(rule["id"], qty, deal_id)
+          if items:
+            payload_text = (
+                "\n".join(f"{i+1}) {x}" for i, x in enumerate(items))
+                if qty > 1
+                else items[0]
+            )
+            updated_rule = await get_delivery_rule(rule["id"])
+            rem_cnt = updated_rule["stock_count"] if updated_rule else 0
+          else:
+            await self.notify_admins(
+                "🚨 <b>Закончился товар в автовыдаче!</b>\n"
+                f"Ключ: <b>{escape(rule['keyword'])}</b> | Лот: {escape(lot_title)}"
+                f" (нужно {qty} шт.)",
+                reply_markup=self._build_deal_kb(deal_id, chat_id),
+                notif_key="notif_delivery",
+            )
+
+        if payload_text:
+          msg = self._format_delivery_message(
+              rule["template"], payload_text, buyer, qty
+          )
+          msg = await self.pm.trigger(
+              "before_delivery", deal=deal, data=msg
+          )
+          await self.api.send_message(chat_id, msg, use_branding=True)
+          try:
+            confirmed = (not (deal.get("props") or {}).get("confirmationRestriction")
+                         and await self.api.confirm_deal_sent(deal_id))
+          except Exception:
+            confirmed = False
+          # Delivery itself succeeded. Never send the stock again to retry confirmation.
+          delivered_ok = True
+          if not confirmed:
+            await self.notify_admins(
+                "⚠️ Товар отправлен в чат, но статус сделки не подтверждён. Проверьте её вручную.",
+                reply_markup=self._build_deal_kb(deal_id, chat_id), notif_key="notif_deal_status",
+            )
+          await self.pm.trigger("after_delivery", deal=deal)
+
+          header_title = (
+              "🚀📦 <b>Выдан товар из мультивыдачи</b>"
+              if rule["mode"] == "multi"
+              else "🚀📦 <b>Выдан товар из автовыдачи</b>"
+          )
+          spoiler_block = f"<tg-spoiler>{escape(payload_text)}</tg-spoiler>"
+          rem_line = (
+              f"\n\nОсталось: <b>{rem_cnt}</b>"
+              if rule["mode"] == "multi"
+              else "\n\nОсталось: ♾"
+          )
+
+          await self.notify_admins(
+              f"{header_title}\n\n"
+              f"🧾 <b>Сделка:</b> <code>{deal_id}</code>\n"
+              f"👤 <b>Покупатель:</b> {escape(buyer)}\n"
+              f"📦 <b>Товар:</b> {escape(lot_title)}\n"
+              f"💰 <b>Сумма:</b> {amount:g}₽\n"
+              f"🧩 <b>Ключевая фраза:</b> {escape(rule['keyword'])}\n"
+              f"<b>Выданная строка:</b>\n{spoiler_block}{rem_line}",
+              reply_markup=self._build_deal_kb(deal_id, chat_id),
+              notif_key="notif_delivery",
+          )
+
+          if rule["mode"] == "multi":
+            if (
+                rem_cnt == 0
+                and await get_setting("auto_unpublish") == "1"
+            ):
+              try:
+                await self.api.unpublish_item(lot_id)
+                await self.notify_admins(
+                    f"🛑 <b>Анти-оверселл:</b> в выдаче"
+                    f" «{escape(rule['keyword'])}» 0 шт., лот <b>{escape(lot_title)}</b>"
+                    " снят с продажи.",
+                    notif_key="notif_delivery",
+                )
+              except Exception:
+                pass
+
+    # Для Auto-SMM подтверждение задаётся на карточке.
+    if (
+        not smm_handled
+        and not delivered_ok
+        and not (deal.get("props") or {}).get("confirmationRestriction")
+        and await get_setting("auto_confirm") == "1"
+    ):
+      c_mode = await get_setting("confirm_filter_mode")
+      if await is_lot_allowed_by_filter("confirm", c_mode, lot_title):
+        try:
+          if not await self.api.confirm_deal_sent(deal_id):
+            raise RuntimeError("Playerok не подтвердил отправку.")
+          await self.notify_admins(
+              f"📦 <b>Автоподтверждение сделки:</b> заказ"
+              f" <code>{deal_id}</code> ({escape(lot_title)}) переведён в"
+              " «Отправлено».",
+              reply_markup=self._build_deal_kb(deal_id, chat_id),
+              notif_key="notif_deal_status",
+          )
+        except Exception:
+          await self.notify_admins(
+              "⚠️ Проверьте статус сделки. Playerok не подтвердил отправку.",
+              reply_markup=self._build_deal_kb(deal_id, chat_id), notif_key="notif_deal_status",
+          )
+
+    async with aiosqlite.connect(DB_PATH) as db:
+      await db.execute(
+          "INSERT INTO sales_history (order_id, lot_id, lot_title, buyer,"
+          " quantity, amount, net_amount) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          (deal_id, lot_id, lot_title, buyer, qty, amount, net_amount),
+      )
+      await db.commit()
+
+
   async def deals_worker(self):
     while True:
       if not self.cfg.get("playerok_token"):
@@ -256,202 +441,24 @@ class AutomationWorkers:
         all_deals = await self.api.get_recent_deals(limit=40)
         await self._track_deals(all_deals)
 
+        try:
+          await self.relist.observe(all_deals)
+        except Exception as exc:
+          logging.warning("Не удалось сохранить очередь автовыставления (%s)", type(exc).__name__)
+
         deals = [
             d for d in all_deals if (d.get("status") or "").upper() == "PAID"
         ]
         for deal in deals:
-          deal_id = deal["id"]
-          async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute(
-                "SELECT 1 FROM sales_history WHERE order_id = ?", (deal_id,)
-            )
-            if await cur.fetchone():
-              continue
-
-          lot_id = deal["item"]["id"]
-          lot_title = deal["item"]["name"]
-          qty = deal.get("quantity", 1)
-          amount = float(deal.get("price", 0))
-          comm = float(await get_setting("commission_rate"))
-          net_amount = round(amount * (1 - comm), 2)
-          buyer = (deal.get("user") or {}).get("username") or "Покупатель"
-          chat_id = (deal.get("chat") or {}).get("id") or ""
-
-          await self.notify_admins(
-              "📋 <b>Новая сделка</b>\n\n"
-              f"🧾 <b>Сделка:</b> <code>{deal_id}</code>\n"
-              f"👤 <b>Покупатель:</b> {escape(buyer)}\n"
-              f"📦 <b>Товар:</b> {escape(lot_title)}\n"
-              f"💰 <b>Сумма:</b> {amount:g}₽",
-              reply_markup=self._build_deal_kb(deal_id, chat_id),
-              notif_key="notif_new_deal",
-          )
-
-          await self.pm.trigger("on_new_order", deal=deal)
-
-          # Проверяем, перехватывает ли сделку плагин Auto-SMM
-          smm_handled = await _try_auto_smm(self.pm, deal, self.api.send_message, self.notify_admins)
-          if smm_handled is None or (not smm_handled and not chat_id):
-            # Unknown ownership: retry on the next poll, never fall back to delivery.
-            continue
-
-          delivered_ok = False
-          if not smm_handled and await get_setting("auto_delivery") == "1":
-            rule = await find_matching_delivery_rule(lot_title)
-            if not rule:
-              await self.notify_admins(
-                  "ℹ️ <b>Заказ без автовыдачи:</b>\n"
-                  f"Лот: <b>{lot_title}</b> (x{qty}) — подходящее ключевое"
-                  " слово не найдено.",
-                  reply_markup=self._build_deal_kb(deal_id, chat_id),
-                  notif_key="notif_delivery",
-              )
-            elif not rule["is_active"]:
-              await self.notify_admins(
-                  f"⏸ <b>Автовыдача по ключу «{rule['keyword']}»"
-                  " выключена!</b>\n"
-                  f"Заказ <code>{deal_id}</code> ({lot_title}) ожидает ручной"
-                  " выдачи.",
-                  reply_markup=self._build_deal_kb(deal_id, chat_id),
-                  notif_key="notif_delivery",
-              )
-            else:
-              payload_text = None
-              rem_cnt = 0
-
-              if rule["mode"] == "single":
-                payload_text = rule["single_content"]
-              else:
-                items = await pop_rule_stock(rule["id"], qty, deal_id)
-                if items:
-                  payload_text = (
-                      "\n".join(f"{i+1}) {x}" for i, x in enumerate(items))
-                      if qty > 1
-                      else items[0]
-                  )
-                  updated_rule = await get_delivery_rule(rule["id"])
-                  rem_cnt = updated_rule["stock_count"] if updated_rule else 0
-                else:
-                  await self.notify_admins(
-                      "🚨 <b>Закончился товар в автовыдаче!</b>\n"
-                      f"Ключ: <b>{rule['keyword']}</b> | Лот: {lot_title}"
-                      f" (нужно {qty} шт.)",
-                      reply_markup=self._build_deal_kb(deal_id, chat_id),
-                      notif_key="notif_delivery",
-                  )
-
-              if payload_text:
-                msg = self._format_delivery_message(
-                    rule["template"], payload_text, buyer, qty
-                )
-                msg = await self.pm.trigger(
-                    "before_delivery", deal=deal, data=msg
-                )
-                await self.api.send_message(chat_id, msg, use_branding=True)
-                await self.api.confirm_deal_sent(deal_id)
-                delivered_ok = True
-                await self.pm.trigger("after_delivery", deal=deal)
-
-                header_title = (
-                    "🚀📦 <b>Выдан товар из мультивыдачи</b>"
-                    if rule["mode"] == "multi"
-                    else "🚀📦 <b>Выдан товар из автовыдачи</b>"
-                )
-                spoiler_block = f"<tg-spoiler>{payload_text}</tg-spoiler>"
-                rem_line = (
-                    f"\n\nОсталось: <b>{rem_cnt}</b>"
-                    if rule["mode"] == "multi"
-                    else "\n\nОсталось: ♾"
-                )
-
-                await self.notify_admins(
-                    f"{header_title}\n\n"
-                    f"🧾 <b>Сделка:</b> <code>{deal_id}</code>\n"
-                    f"👤 <b>Покупатель:</b> {buyer}\n"
-                    f"📦 <b>Товар:</b> {lot_title}\n"
-                    f"💰 <b>Сумма:</b> {amount:g}₽\n"
-                    f"🧩 <b>Ключевая фраза:</b> {rule['keyword']}\n"
-                    f"<b>Выданная строка:</b>\n{spoiler_block}{rem_line}",
-                    reply_markup=self._build_deal_kb(deal_id, chat_id),
-                    notif_key="notif_delivery",
-                )
-
-                if rule["mode"] == "multi":
-                  if (
-                      rem_cnt == 0
-                      and await get_setting("auto_unpublish") == "1"
-                  ):
-                    try:
-                      await self.api.unpublish_item(lot_id)
-                      await self.notify_admins(
-                          f"🛑 <b>Анти-оверселл:</b> в выдаче"
-                          f" «{rule['keyword']}» 0 шт., лот <b>{lot_title}</b>"
-                          " снят с продажи.",
-                          notif_key="notif_delivery",
-                      )
-                    except Exception:
-                      pass
-
-          # Для Auto-SMM подтверждение задаётся на карточке.
-          if (
-              not smm_handled
-              and not delivered_ok
-              and await get_setting("auto_confirm") == "1"
-          ):
-            c_mode = await get_setting("confirm_filter_mode")
-            if await is_lot_allowed_by_filter("confirm", c_mode, lot_title):
-              try:
-                await self.api.confirm_deal_sent(deal_id)
-                await self.notify_admins(
-                    f"📦 <b>Автоподтверждение сделки:</b> заказ"
-                    f" <code>{deal_id}</code> ({lot_title}) переведён в"
-                    " «Отправлено».",
-                    reply_markup=self._build_deal_kb(deal_id, chat_id),
-                    notif_key="notif_deal_status",
-                )
-              except Exception:
-                pass
-
-          async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                "INSERT INTO sales_history (order_id, lot_id, lot_title, buyer,"
-                " quantity, amount, net_amount) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (deal_id, lot_id, lot_title, buyer, qty, amount, net_amount),
-            )
-            await db.commit()
-
-          if await get_setting("auto_relist") == "1":
-            r_mode = await get_setting("relist_filter_mode")
-            if await is_lot_allowed_by_filter("relist", r_mode, lot_title):
-              rule = await find_matching_delivery_rule(lot_title)
-              can_relist = True
-              if (
-                  rule
-                  and rule["mode"] == "multi"
-                  and rule["stock_count"] == 0
-                  and await get_setting("auto_unpublish") == "1"
-              ):
-                can_relist = False
-
-              if can_relist:
-                grouped = await self.api.get_all_lots_detailed()
-                target = next(
-                    (x for x in grouped["completed"] if x["id"] == lot_id), None
-                )
-                if target:
-                  prem_cost = float(target.get("premiumPublishPrice") or 0)
-                  max_cost = float(await get_setting("max_relist_cost"))
-                  if prem_cost <= max_cost:
-                    await asyncio.sleep(2)
-                    await self.api.publish_item(lot_id)
-                    await self.pm.trigger(
-                        "on_lot_relisted", lot_id=lot_id, title=lot_title
-                    )
-                    await self.notify_admins(
-                        f"♻️ <b>Автовыставление:</b> {lot_title} (цена:"
-                        f" <code>{prem_cost} ₽</code>)",
-                        notif_key="notif_deal_status",
-                    )
+          try:
+            async with self.api.deal_lock(deal["id"]):
+              await self._process_sale(deal)
+          except Exception as exc:
+            logging.warning("Не удалось обработать продажу (%s)", type(exc).__name__)
+        try:
+          await self.relist.process()
+        except Exception as exc:
+          logging.warning("Проверка автовыставления (%s)", type(exc).__name__)
 
         now_ts = datetime.now(MSK_TZ).timestamp()
 
@@ -463,32 +470,6 @@ class AutomationWorkers:
             await self._send_reminders(all_deals)
           except Exception as exc:
             logging.warning("Проверка напоминаний: %s", type(exc).__name__)
-
-        if (
-            await get_setting("auto_relist") == "1"
-            and await get_setting("relist_expired") == "1"
-            and (now_ts - self.last_expired_check_ts) >= 180
-        ):
-          self.last_expired_check_ts = now_ts
-          grouped = await self.api.get_all_lots_detailed()
-          r_mode = await get_setting("relist_filter_mode")
-          max_cost = float(await get_setting("max_relist_cost"))
-          for exp_item in grouped.get("expired", []):
-            if await is_lot_allowed_by_filter(
-                "relist", r_mode, exp_item["name"]
-            ):
-              prem_cost = float(exp_item.get("premiumPublishPrice") or 0)
-              if prem_cost <= max_cost:
-                try:
-                  await self.api.publish_item(exp_item["id"])
-                  await self.notify_admins(
-                      f"♻️ <b>Восстановлен истекший товар:</b>"
-                      f" {exp_item['name']}",
-                      notif_key="notif_deal_status",
-                  )
-                  await asyncio.sleep(1.5)
-                except Exception:
-                  pass
 
       except Exception as e:
         print(f"[DealsWorker Error] {e}")
@@ -639,12 +620,12 @@ class AutomationWorkers:
 
           file_url = (last_msg.get("file") or {}).get("url")
           if file_url:
-            link_line = f"🖼 Скрин: {file_url}"
+            link_line = "🖼 Прикреплён скриншот"
             display_text = f"{msg_text}\n{link_line}" if msg_text else link_line
           else:
             display_text = msg_text or "(пустое сообщение)"
 
-          display_text = escape(display_text)
+          display_text = escape(display_text[:3300])
           buyer_name = escape(sender.get("username") or "Покупатель")
           text_lower = msg_text.lower()
 
@@ -660,6 +641,8 @@ class AutomationWorkers:
           kb.button(
               text="📜 Просмотр чата", callback_data=f"chat:hist:{chat_id}"
           )
+          if file_url:
+            kb.button(text="🖼 Посмотреть скриншот", callback_data=image_callback(chat_id, msg_id))
           kb.adjust(2, 1)
 
           if is_system:
@@ -754,14 +737,14 @@ class AutomationWorkers:
             await db.commit()
             stars = "⭐" * int(r.get("rating") or 5)
             author = (r.get("user") or {}).get("username", "Покупатель")
-            rtxt = r.get("text") or "—"
+            rtxt = r.get("text") or "Без текста"
             rdate = (r.get("createdAt") or "")[:19].replace("T", " ")
             await self.notify_admins(
                 "✨ <b>Новый отзыв по сделке</b>\n\n"
-                f"👤 <b>Покупатель:</b> {author}\n"
+                f"👤 <b>Покупатель:</b> {escape(author)}\n"
                 f"⭐ <b>Оценка:</b> {stars}\n"
-                f"📝 <b>Оставил:</b> {author}\n"
-                f"💬 <b>Текст:</b> {rtxt}\n"
+                f"📝 <b>Оставил:</b> {escape(author)}\n"
+                f"💬 <b>Текст:</b> {escape(rtxt[:3000])}\n"
                 f"📅 <b>Дата:</b> {rdate}",
                 notif_key="notif_review",
             )

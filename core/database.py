@@ -1,3 +1,5 @@
+from time import time
+
 import aiosqlite
 
 DB_PATH = "playerock_cdx.db"
@@ -120,6 +122,20 @@ async def init_db():
                 has_complaint INTEGER DEFAULT 0
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS relist_queue (
+                job_id TEXT PRIMARY KEY,
+                deal_id TEXT,
+                lot_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created REAL NOT NULL,
+                state TEXT DEFAULT 'waiting',
+                retry_at REAL DEFAULT 0,
+                attempts INTEGER DEFAULT 0,
+                reason TEXT DEFAULT ''
+            )
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS relist_due ON relist_queue(state,retry_at)")
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS deal_reminders (
@@ -162,6 +178,12 @@ async def get_setting(key: str) -> str:
 async def set_setting(key: str, value: str):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+        if key == "auto_relist":
+            # Re-enabling the feature must not publish orders from the disabled period.
+            await db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('relist_since', ?)",
+                             (str(time()),))
+            if value != "1":
+                await db.execute("UPDATE relist_queue SET state='skipped' WHERE state='waiting' AND deal_id IS NOT NULL")
         await db.commit()
 
 

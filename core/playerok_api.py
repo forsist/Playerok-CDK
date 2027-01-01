@@ -10,6 +10,8 @@ import urllib.parse
 
 from curl_cffi.requests import AsyncSession
 from core.database import get_setting
+from core.lot_details import _fetch_item
+from core.chat_media import download_image, normalize_media, upload_image
 
 
 PLAYEROK_UNAVAILABLE = "Серверы Playerok временно недоступны."
@@ -22,16 +24,16 @@ class PlayerokUnavailable(RuntimeError):
 
 class PlayerokAPI:
   ITEMS_HASH = (
-      "86fa669d22aad9fbee0a5b9a0608fe8f296fd6a58bfd6cc88c5f7ce195133ede"
+      "3f20c731f8f769a094ee3fa32e09f8e12250357e9a4f0ebb4e6988e7a0bb9260"
   )
   BALANCE_HASH = (
-      "836ba5f37fd9377acacdfe93b879566f87791f8119704ee6844382af69248d48"
+      "a11039bbf514e8b9cb9901efbd81553574fab3bdcb75713afec40fb8de676d10"
   )
   PROFILE_LEGACY_HASH = (
-      "895fd356b5f8b78aa62def10ec3b15ac051f7463a0aeebd0ae7a011547966048"
+      "48cadfa521497f9445eaa9abda29a4251149636d9393f536165889a61e332384"
   )
   TESTIMONIALS_HASH = (
-      "10faca81708f7983cf733386a1d7d967d71961f0885c50fd07db46704d148d3e"
+      "773d40b7efec82a4b86021ba8bcaa462f68eb236e255926f2168c5cd4685e881"
   )
   ITEM_PRIORITY_STATUSES_HASH = (
       "b922220c6f979537e1b99de6af8f5c13727daeff66727f679f07f986ce1c025a"
@@ -64,6 +66,9 @@ class PlayerokAPI:
     self.proxy = proxy
     self.my_user_id = None
     self._unsupported_fields = set()
+    self._plain_operations = set()
+    self._deal_locks = [asyncio.Lock() for _ in range(32)]
+    self._deals_cache = None
     self.api_errors = deque(maxlen=25)
     self.on_cookies_update = on_cookies_update
 
@@ -370,12 +375,14 @@ class PlayerokAPI:
       self.headers["User-Agent"] = user_agent
     self.my_user_id = None
     self._lots_cache = None
+    self._deals_cache = None
     self._lots_cache_ts = 0.0
     self.consecutive_failures = 0
     self.connection_state = "healthy"
     self.last_fatal_reason = ""
 
   def _invalidate_lots_cache(self):
+    self._lots_cache = None
     self._lots_cache_ts = 0.0
 
   def _record_error(self, operation: str, err: str, is_fatal: bool = False):
@@ -590,7 +597,7 @@ class PlayerokAPI:
   async def get_local_balance(self) -> Dict[str, float]:
     try:
       data = await self._gql_persisted(
-          "viewerLocalBalance", self.BALANCE_HASH, {}
+          "viewerBalance", self.BALANCE_HASH, {}
       )
       bal = (data.get("viewer") or {}).get("balance") or {}
       avail = float(bal.get("available") or 0)
@@ -606,7 +613,7 @@ class PlayerokAPI:
   async def get_profile_legacy(self, username: str) -> dict:
     try:
       data = await self._gql_persisted(
-          "profileLegacyUser",
+          "user",
           self.PROFILE_LEGACY_HASH,
           {"username": username, "hasSupportAccess": False},
           gql_path="/profile/[username]/reviews",
@@ -623,13 +630,14 @@ class PlayerokAPI:
             username
             email
             createdAt
-            balance {
-              available
-            }
+            balance { available frozen pendingIncome }
+            #extra
           }
         }
         """
-    data = await self._gql("viewer", query)
+    data = await self._notification_query(
+        "viewer", query, {}, {"profile": "profile { rating testimonialCounter }"}
+    )
     viewer = data.get("viewer") or {}
 
     if not viewer or not viewer.get("id"):
@@ -642,33 +650,16 @@ class PlayerokAPI:
     username = viewer.get("username")
     bal = viewer.get("balance") or {}
     avail = float(bal.get("available") or 0)
-    frozen = float(bal.get("frozen") or 0)
-
-    try:
-      local_bal = await self.get_local_balance()
-      if local_bal["available"] > 0 or local_bal["frozen"] > 0:
-        avail = local_bal["available"]
-        frozen = local_bal["frozen"]
-    except Exception:
-      pass
-
-    rating = "—"
-    reviews_count = "—"
-    if username:
-      legacy = await self.get_profile_legacy(username)
-      if legacy:
-        prof = legacy.get("profile") or {}
-        if prof.get("rating") is not None:
-          rating = prof["rating"]
-        if prof.get("testimonialCounter") is not None:
-          reviews_count = prof["testimonialCounter"]
-
-        l_bal = legacy.get("balance") or {}
-        if l_bal:
-          avail = float(l_bal.get("available") or avail)
-          frozen = float(
-              l_bal.get("pendingIncome") or l_bal.get("frozen") or frozen
-          )
+    frozen = float(bal.get("frozen") or bal.get("pendingIncome") or 0)
+    profile = viewer.get("profile") or {}
+    if not profile and username:
+      profile = (await self.get_profile_legacy(username)).get("profile") or {}
+    rating = profile.get("rating")
+    reviews_count = profile.get("testimonialCounter")
+    if rating is None:
+      rating = "нет оценок"
+    if reviews_count is None:
+      reviews_count = "нет данных"
 
     return {
         "id": self.my_user_id,
@@ -683,6 +674,39 @@ class PlayerokAPI:
             "total": round(avail + frozen, 2),
         },
     }
+
+  # Fields and operation names follow playerokapi/_queries.py.
+  _ITEMS_QUERY = """
+    query items($filter: ItemFilter, $pagination: Pagination, $showForbiddenImage: Boolean) {
+      items(filter: $filter, pagination: $pagination) {
+        edges { node { ... on MyItemProfile {
+          id slug priority status name price rawPrice statusExpirationDate
+          attachment(showForbiddenImage: $showForbiddenImage) { id url }
+          user { id username rating testimonialCounter }
+          game { name } category { name } createdAt approvalDate
+          viewsCounter dealsCounter keepInSale
+        } } }
+        pageInfo { endCursor hasNextPage }
+      }
+    }"""
+  _TARIFFS_QUERY = """
+    query itemPriorityStatuses($itemId: UUID, $price: NonNegativeFloat!) {
+      itemPriorityStatuses(itemId: $itemId, price: $price) {
+        id price name type period priceRange { min max }
+      }
+    }"""
+
+  async def _read_query(self, name, digest, query, variables, path):
+    # Only switch on explicit APQ errors. Never retry writes or transport failures.
+    if name not in self._plain_operations:
+      try:
+        return await self._gql_persisted(name, digest, variables, gql_path=path)
+      except RuntimeError as exc:
+        error = str(exc).lower().replace("_", "").replace(" ", "")
+        if "persistedquerynotfound" not in error and "persistedquerynotsupported" not in error:
+          raise
+        self._plain_operations.add(name)
+    return await self._gql(name, query, variables)
 
   async def get_all_lots_detailed(self, force_refresh: bool = False) -> dict:
     now = time.monotonic()
@@ -719,16 +743,12 @@ class PlayerokAPI:
               "filter": {
                   "userId": self.my_user_id,
                   "status": statuses,
-                  "withOfficial": False,
               },
               "showForbiddenImage": True,
           }
           try:
-            data = await self._gql_persisted(
-                "items",
-                self.ITEMS_HASH,
-                variables,
-                gql_path="/profile/[username]/products",
+            data = await self._read_query(
+                "items", self.ITEMS_HASH, self._ITEMS_QUERY, variables, "/profile/[username]/products"
             )
           except RuntimeError as e:
             msg = str(e)
@@ -743,9 +763,9 @@ class PlayerokAPI:
           edges = items_conn.get("edges") or []
 
           for edge in edges:
-            node = edge["node"]
+            node = edge.get("node") or {}
             nid = node.get("id")
-            if nid in seen_ids:
+            if not nid or nid in seen_ids:
               continue
             seen_ids.add(nid)
 
@@ -766,7 +786,7 @@ class PlayerokAPI:
               grouped["pending"].append(node)
 
           page_info = items_conn.get("pageInfo") or {}
-          if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
+          if not page_info.get("hasNextPage") or page_info.get("endCursor") in (None, "", cursor):
             break
           cursor = page_info["endCursor"]
 
@@ -776,7 +796,7 @@ class PlayerokAPI:
     except RuntimeError as e:
       if (
           ("429" in str(e) or "TOO_MANY_REQUESTS" in str(e))
-          and self._lots_cache is not None
+          and not force_refresh and self._lots_cache is not None
       ):
         return self._lots_cache
       raise
@@ -784,7 +804,16 @@ class PlayerokAPI:
   async def get_item_by_id(
       self, item_id: str, force_refresh: bool = False
   ) -> Optional[dict]:
-    grouped = await self.get_all_lots_detailed(force_refresh=force_refresh)
+    if force_refresh:
+      data = await _fetch_item(self, item_id)
+      node = (data or {}).get("item") or {}
+      if node.get("id") != item_id or node.get("__typename", "MyItem") != "MyItem":
+        return None
+      owner = (node.get("user") or {}).get("id")
+      if owner and self.my_user_id and owner != self.my_user_id:
+        return None
+      return node
+    grouped = await self.get_all_lots_detailed()
     for cat_items in grouped.values():
       for it in cat_items:
         if it["id"] == item_id:
@@ -794,11 +823,9 @@ class PlayerokAPI:
   async def get_item_priority_statuses(
       self, item_id: str, item_price: int | str
   ) -> List[dict]:
-    data = await self._gql_persisted(
-        "itemPriorityStatuses",
-        self.ITEM_PRIORITY_STATUSES_HASH,
-        {"itemId": item_id, "price": int(item_price)},
-        gql_path="/products/[slug]",
+    data = await self._read_query(
+        "itemPriorityStatuses", self.ITEM_PRIORITY_STATUSES_HASH, self._TARIFFS_QUERY,
+        {"itemId": item_id, "price": float(item_price)}, "/products/[slug]",
     )
     return data.get("itemPriorityStatuses") or []
 
@@ -832,7 +859,7 @@ class PlayerokAPI:
           }
         }
         """
-    await self._gql(
+    result = await self._gql(
         "increaseItemPriorityStatus",
         query,
         {
@@ -847,6 +874,8 @@ class PlayerokAPI:
         },
     )
     self._invalidate_lots_cache()
+    if ((result or {}).get("increaseItemPriorityStatus") or {}).get("id") != item_id:
+      raise RuntimeError("Playerok не подтвердил поднятие. Проверьте товар перед повтором.")
     return True
 
   async def publish_item(
@@ -856,14 +885,16 @@ class PlayerokAPI:
       transaction_provider_id: str = "LOCAL",
   ) -> bool:
     if not priority_status_id:
-      it = await self.get_item_by_id(item_id)
-      item_price = (it or {}).get("price") or (it or {}).get("rawPrice") or 0
-      statuses = await self.get_item_priority_statuses(item_id, item_price)
-      if not statuses:
-        raise RuntimeError(
-            f"Нет доступных статусов приоритета для публикации {item_id}"
-        )
-      priority_status_id = statuses[0]["id"]
+      item = await self.get_item_by_id(item_id, force_refresh=True)
+      if not item or item.get("status") in ("APPROVED", "ACTIVE", "PENDING_MODERATION", "PENDING_APPROVAL"):
+        raise RuntimeError("Не удалось проверить товар.")
+      statuses = await self.get_item_priority_statuses(item_id, item.get("price") or item.get("rawPrice"))
+      # A button without a price confirmation can only publish for free.
+      priority_status_id = next((t.get("id") for t in statuses
+                                 if t.get("id") and t.get("price") in (0, "0", "0.0", "0.00")
+                                 and not isinstance(t.get("price"), bool)), None)
+      if not priority_status_id:
+        raise RuntimeError("Бесплатный тариф недоступен. Выберите тариф на Playerok.")
 
     query = """
         mutation publishItem($input: PublishItemInput!) {
@@ -874,7 +905,7 @@ class PlayerokAPI:
           }
         }
         """
-    await self._gql(
+    data = await self._gql(
         "publishItem",
         query,
         {
@@ -886,6 +917,11 @@ class PlayerokAPI:
         },
     )
     self._invalidate_lots_cache()
+    published = (data or {}).get("publishItem") or {}
+    if not published.get("id") or published.get("status") not in (
+        "APPROVED", "ACTIVE", "PENDING_APPROVAL", "PENDING_MODERATION"
+    ):
+      raise RuntimeError("Playerok не подтвердил публикацию. Проверьте товар перед повтором.")
     return True
 
   async def unpublish_item(self, item_id: str) -> bool:
@@ -894,8 +930,11 @@ class PlayerokAPI:
           archiveItem(input: $input) { id status }
         }
         """
-    await self._gql("archiveItem", query, {"input": {"id": item_id}})
+    data = await self._gql("archiveItem", query, {"input": {"id": item_id}})
     self._invalidate_lots_cache()
+    archived = (data or {}).get("archiveItem") or {}
+    if archived.get("id") != item_id or archived.get("status") not in ("ARCHIVE", "DISCONTINUED", "DRAFT"):
+      raise RuntimeError("Playerok не подтвердил снятие товара с продажи.")
     return True
 
   async def _notification_query(self, operation, query, variables, optional):
@@ -920,57 +959,89 @@ class PlayerokAPI:
           raise
         self._unsupported_fields.update((operation, k) for k in bad)
 
+  _DEAL_FIELDS = """
+    id status direction hasProblem createdAt
+    props { confirmationRestriction }
+    quantity { quantity totalMinor }
+    item { id name price }
+    chat { id }
+    user { id username }
+    logs { event createdAt user { role } }
+  """
+
+  @staticmethod
+  def _deal(node):
+    deal = dict(node)
+    # Some Playerok responses encode hasProblem as "false"/"0".
+    # An unrecognised value must not trigger automatic delivery.
+    deal["hasProblem"] = str(node.get("hasProblem")).strip().lower() not in ("0", "false")
+    quantity = node.get("quantity")
+    total = None
+    if isinstance(quantity, dict):
+      total = quantity.get("totalMinor")
+      quantity = quantity.get("quantity")
+    deal["quantity"] = int(quantity) if quantity is not None else 1
+    price = (node.get("item") or {}).get("price")
+    deal["price"] = float(total) / 100 if total is not None else (
+        float(price) if price is not None else None
+    )
+    return deal
+
   async def _fetch_deals_by_statuses(
       self, statuses: Optional[List[str]] = None, limit: int = 40
   ) -> List[dict]:
     if not self.my_user_id:
-      info = await self.get_account_info()
-      self.my_user_id = info.get("id")
-
+      self.my_user_id = (await self.get_account_info())["id"]
     query = """
-        query userDeals($pagination: Pagination, $filter: ItemDealFilter!) {
+        query deals($pagination: Pagination, $filter: ItemDealFilter!) {
           deals(pagination: $pagination, filter: $filter) {
-            edges {
-              node {
-                id
-                status
-                #extra
-                item { id name price }
-                chat { id }
-                user { id username }
-              }
-            }
+            edges { node { #fields } }
+            pageInfo { endCursor hasNextPage }
           }
         }
-        """
-    flt = {"userId": self.my_user_id}
+        """.replace("#fields", self._DEAL_FIELDS)
+    flt = {"userId": self.my_user_id, "direction": "OUT"}
     if statuses:
       flt["status"] = statuses
 
-    data = await self._notification_query(
-        "userDeals", query, {"pagination": {"first": limit}, "filter": flt},
-        {"hasProblem": "hasProblem", "logs": "logs { event createdAt user { role } }"},
-    )
-    edges = data.get("deals", {}).get("edges", [])
-
-    result = []
-    for e in edges:
-      node = e["node"]
-      item_obj = node.get("item") or {}
-      node.setdefault("quantity", 1)
-      node["price"] = float(item_obj.get("price") or 0)
-      result.append(node)
-    return result
+    result = {}
+    limit = min(limit, 100)
+    cursor = None
+    while len(result) < limit:
+      pagination = {"first": min(24, limit - len(result))}
+      if cursor:
+        pagination["after"] = cursor
+      data = await self._gql("deals", query, {"pagination": pagination, "filter": flt})
+      page = data.get("deals") or {}
+      before = len(result)
+      for edge in page.get("edges") or []:
+        node = edge.get("node") or {}
+        if node.get("id") and node.get("direction") == "OUT":
+          result[node["id"]] = self._deal(node)
+      info = page.get("pageInfo") or {}
+      after = info.get("endCursor")
+      if not info.get("hasNextPage") or not after or cursor == after or len(result) == before:
+        break
+      cursor = after
+    return list(result.values())[:limit]
 
   async def get_recent_deals(self, limit: int = 40) -> List[dict]:
     return await self._fetch_deals_by_statuses(None, limit=limit)
 
+  async def sales_page_data(self, refresh=False):
+    """Brief snapshot for consistent paging. Actions always re-read one live deal."""
+    if not refresh and self._deals_cache and time.monotonic() - self._deals_cache[0] < 30:
+      return self._deals_cache[1]
+    result = await self.get_recent_deals(limit=100)
+    self._deals_cache = time.monotonic(), result
+    return result
+
   async def get_deal_by_id(self, deal_id: str) -> Optional[dict]:
-    deals = await self.get_recent_deals(limit=60)
-    for d in deals:
-      if d["id"] == deal_id:
-        return d
-    return None
+    query = "query deal($id: UUID!) { deal(id: $id) { " + self._DEAL_FIELDS + " } }"
+    node = (await self._gql("deal", query, {"id": deal_id})).get("deal")
+    if not node or node.get("id") != deal_id or node.get("direction") != "OUT":
+      return None
+    return self._deal(node)
 
   async def get_paid_deals(self) -> List[dict]:
     return await self._fetch_deals_by_statuses(["PAID"], limit=30)
@@ -983,41 +1054,45 @@ class PlayerokAPI:
       info = await self.get_account_info()
       self.my_user_id = info.get("id")
 
-    variables = {
-        "pagination": {"first": limit},
-        "filter": {
-            "userId": self.my_user_id,
-            "hasComment": False,
-            "status": ["APPROVED"],
-        },
-        "sort": {"direction": "DESC", "field": "createdAt"},
-        "hasSupportAccess": False,
-    }
-    try:
-      data = await self._gql_persisted(
-          "testimonials",
-          self.TESTIMONIALS_HASH,
-          variables,
-          gql_path="/profile/[username]/reviews",
-      )
-      edges = (data.get("testimonials") or {}).get("edges", [])
-      result = []
-      for e in edges:
-        node = e.get("node") or {}
-        deal = node.get("deal") or {}
-        item = deal.get("item") or node.get("item") or {}
+    query = """
+      query testimonials($pagination: Pagination, $sort: Sort, $filter: TestimonialFilter!) {
+        testimonials(pagination: $pagination, sort: $sort, filter: $filter) {
+          edges { node { id rating text createdAt creator { username } deal { item { name } } } }
+          pageInfo { endCursor hasNextPage }
+        }
+      }"""
+    result = {}
+    limit = min(100, max(0, limit))
+    cursor = None
+    while len(result) < limit:
+      variables = {
+          "pagination": {"first": min(24, limit - len(result)), "after": cursor},
+          "filter": {"userId": self.my_user_id, "hasComment": False, "status": ["APPROVED"]},
+          "sort": {"direction": "DESC", "field": "createdAt"},
+          "hasSupportAccess": False,
+      }
+      data = await self._read_query("testimonials", self.TESTIMONIALS_HASH, query,
+                                    variables, "/profile/[username]/reviews")
+      page = data.get("testimonials") or {}
+      before = len(result)
+      for edge in page.get("edges") or []:
+        node = (edge or {}).get("node") or {}
+        if not node.get("id"):
+          continue
+        item = (node.get("deal") or {}).get("item") or node.get("item") or {}
         creator = node.get("creator") or node.get("user") or {}
-        result.append({
-            "id": node.get("id"),
-            "rating": node.get("rating", 5),
-            "text": node.get("text") or "Без текста",
+        result[node["id"]] = {
+            "id": node["id"], "rating": node.get("rating"), "text": node.get("text") or "",
             "createdAt": node.get("createdAt") or "",
             "user": {"username": creator.get("username") or "Покупатель"},
             "item": {"name": item.get("name") or "Товар"},
-        })
-      return result
-    except Exception:
-      return []
+        }
+      info = page.get("pageInfo") or {}
+      after = info.get("endCursor")
+      if not info.get("hasNextPage") or not after or cursor == after or len(result) == before:
+        break
+      cursor = after
+    return list(result.values())[:limit]
 
   async def get_unread_chats(self) -> List[dict]:
     query = """
@@ -1039,10 +1114,14 @@ class PlayerokAPI:
         }
         """
     data = await self._notification_query(
-        "userChats", query, {"pagination": {"first": 25}},
-        {"deal": "deal { id }", "moderator": "moderator { id }", "createdAt": "createdAt"},
+        "userChats", query, {"pagination": {"first": 24}},
+        {"deal": "deal { id }", "moderator": "moderator { id }", "createdAt": "createdAt",
+         "images": "images { id url }", "imageLinks": "imageLinks"},
     )
-    return [e["node"] for e in data.get("chats", {}).get("edges", [])]
+    chats = [e["node"] for e in (data.get("chats") or {}).get("edges") or [] if e and e.get("node")]
+    for chat in chats:
+      normalize_media(chat.get("lastMessage"))
+    return chats
 
   async def get_chat_messages(self, chat_id: str, limit: int = 15) -> List[dict]:
     query = """
@@ -1055,32 +1134,17 @@ class PlayerokAPI:
                 createdAt
                 user { id username }
                 file { id url }
+                #extra
               }
             }
           }
         }
         """
-    try:
-      data = await self._gql(
-          "chatMessages",
-          query,
-          {
-              "filter": {"chatId": chat_id},
-              "pagination": {"last": limit},
-          },
-      )
-    except RuntimeError:
-      data = await self._gql(
-          "chatMessages",
-          query,
-          {
-              "filter": {"chatId": chat_id},
-              "pagination": {"first": limit},
-          },
-      )
-
+    data = await self._notification_query("chatMessages", query, {
+        "filter": {"chatId": chat_id}, "pagination": {"first": min(24, max(1, limit))}
+    }, {"images": "images { id url }", "imageLinks": "imageLinks", "deal": "deal { id }"})
     edges = (data.get("chatMessages") or {}).get("edges", [])
-    messages = [e["node"] for e in edges]
+    messages = [normalize_media(e["node"]) for e in edges or [] if e and e.get("node")]
     messages.sort(key=lambda m: m.get("createdAt") or "")
     return messages
 
@@ -1093,25 +1157,45 @@ class PlayerokAPI:
       if brand:
         final_text = f"{text}\n\n{brand}"
 
+    return await self._create_message(chat_id, final_text, [])
+
+  async def _create_message(self, chat_id, text, images):
     query = """
         mutation createChatMessage($input: CreateChatMessageInput!) {
           createChatMessage(input: $input) { id }
         }
         """
-    await self._gql(
-        "createChatMessage",
-        query,
-        {"input": {"chatId": chat_id, "text": final_text}},
-    )
+    data = await self._gql("createChatMessage", query, {
+        "input": {"chatId": chat_id, "text": text, "imagesIds": images}
+    })
+    mid = (data.get("createChatMessage") or {}).get("id")
+    if not mid:
+      raise RuntimeError("Отправка не подтверждена. Проверьте историю чата.")
+    return mid
+
+  async def send_chat_image(self, chat_id, data, filename, caption=""):
+    return await upload_image(self, chat_id, data, caption)
+
+  async def get_chat_image(self, url):
+    return await download_image(url)
+
+  def deal_lock(self, deal_id):
+    """Serialize a manual decision with the worker handling the same sale."""
+    return self._deal_locks[hash(deal_id) % len(self._deal_locks)]
 
   async def confirm_deal_sent(self, deal_id: str):
+    return await self._change_deal(deal_id, "SENT")
+
+  async def refund_deal(self, deal_id: str):
+    return await self._change_deal(deal_id, "ROLLED_BACK")
+
+  async def _change_deal(self, deal_id, status):
     query = """
         mutation updateDeal($input: UpdateItemDealInput!) {
           updateDeal(input: $input) { id status }
         }
         """
-    result = await self._gql(
-        "updateDeal", query, {"input": {"id": deal_id, "status": "SENT"}}
-    )
+    result = await self._gql("updateDeal", query, {"input": {"id": deal_id, "status": status}})
+    self._deals_cache = None
     updated = (result or {}).get("updateDeal") or {}
-    return updated.get("id") == deal_id and updated.get("status") == "SENT"
+    return updated.get("id") == deal_id and updated.get("status") == status

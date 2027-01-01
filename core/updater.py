@@ -17,6 +17,8 @@ PENDING = ".cdx-update.zip"
 TOP = {"start_cdx.py", "install.sh", "start.sh", "start.bat", "requirements.txt",
        "cdx_runtime.so", "cdx_runtime.pyd", "plugin_system/__init__.py"}
 REQUIRED = {"start_cdx.py", "core/updater.py", "bot/admin_utils.py", "bot/lots.py",
+            "bot/deals.py", "bot/chats.py", "bot/chat_ui.py", "core/lot_details.py",
+            "core/chat_media.py", "core/workers.py", "core/database.py", "core/relist.py",
             "core/playerok_api.py", "requirements.txt", "cdx_runtime.so", "cdx_runtime.pyd"}
 for module in ("plugin_manager", "plugin_guard"):
     for ext in ("so", "pyd"):

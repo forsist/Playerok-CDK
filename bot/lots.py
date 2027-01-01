@@ -11,6 +11,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from bot.keyboards import build_main_menu
 from bot.states import LotSearchState
 from core.database import is_user_authorized
+from core.lot_details import get_lot_details
 from core.utils import STATUS_ICON_MAP, short_text
 
 router = Router()
@@ -70,11 +71,7 @@ async def render_lots_page(
     force_refresh: bool = False,
 ):
   grouped = await api.get_all_lots_detailed(force_refresh=force_refresh)
-  all_items = []
-  for cat_key, lst in grouped.items():
-    for it in lst:
-      it["_cat"] = cat_key
-      all_items.append(it)
+  all_items = [{**it, "_cat": cat} for cat, lots in grouped.items() for it in lots]
 
   filtered = []
   q_low = search_q.lower().strip()
@@ -106,15 +103,14 @@ async def render_lots_page(
   sort_label = (
       "дороже -> дешевле" if sort_mode == "desc" else "дешевле -> дороже"
   )
-  search_line = f"\n🔎 <b>Поиск:</b> <code>{search_q}</code>" if search_q else ""
+  search_line = f"\n🔎 <b>Поиск:</b> <code>{escape(search_q[:200])}</code>" if search_q else ""
 
   text = (
       "📦 <b>Товары аккаунта</b>\n\n"
-      "ℹ️ <i>Отображаются только последние 70 товаров.</i>\n\n"
       f"📊 <b>Найдено:</b> {total} из {len(all_items)} загруженных\n"
       f"📄 <b>Страница:</b> {page + 1}/{total_pages}\n\n"
       "🎛 <b>Текущие фильтры</b>\n"
-      f"📌 <b>Статусы:</b> {st_names.get(status_filter, status_filter)}\n"
+      f"📌 <b>Статусы:</b> {escape(st_names.get(status_filter, status_filter))}\n"
       f"💳 <b>Сортировка:</b> {sort_label}{search_line}\n\n"
       "🏷 <b>Легенда статусов</b>\n"
       "✅ Одобрен · 🔍 На модерации · 💰 Продан · ⛔ Заблок./Отклон. · 📄 Черновик"
@@ -178,7 +174,7 @@ async def cb_lots_summary(call: types.CallbackQuery, api, pm):
       return
     await _safe_edit_text(
         call.message,
-        f"❌ Ошибка загрузки лотов: <code>{e}</code>",
+        "Не удалось загрузить товары с Playerok. Попробуйте ещё раз позже.",
         reply_markup=build_main_menu(pm=pm),
         parse_mode="HTML",
     )
@@ -205,7 +201,7 @@ async def cb_lots_page(call: types.CallbackQuery, api):
           show_alert=True,
       )
     else:
-      await call.answer(f"❌ Ошибка: {str(e)[:120]}", show_alert=True)
+      await call.answer("Не удалось загрузить товары с Playerok. Попробуйте позже.", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("lots_r:"))
@@ -230,7 +226,7 @@ async def cb_lots_refresh(call: types.CallbackQuery, api):
           show_alert=True,
       )
     else:
-      await call.answer(f"❌ Ошибка: {str(e)[:120]}", show_alert=True)
+      await call.message.answer("Не удалось обновить товары с Playerok. Попробуйте позже.")
 
 
 @router.callback_query(F.data.startswith("lots_flt:"))
@@ -278,7 +274,9 @@ async def cb_lots_search(call: types.CallbackQuery, state: FSMContext):
 
 @router.message(LotSearchState.waiting_query)
 async def proc_lots_search(message: types.Message, state: FSMContext, api):
-  q = message.text.strip()
+  q = (message.text or "").strip()
+  if not q:
+    return await message.answer("Введите название товара текстом.")
   await state.clear()
   try:
     await render_lots_page(message, api, "all", "desc", q, 0, is_edit=False)
@@ -288,7 +286,7 @@ async def proc_lots_search(message: types.Message, state: FSMContext, api):
           "⏳ Playerok временно ограничил запросы (429). Подожди 15–30 сек."
       )
     else:
-      await message.answer(f"❌ Ошибка поиска: <code>{e}</code>", parse_mode="HTML")
+      await message.answer("Не удалось загрузить товары с Playerok. Попробуйте ещё раз позже.")
 
 
 def format_lot_card(item, info, status):
@@ -299,11 +297,23 @@ def format_lot_card(item, info, status):
   def date(key):
     return value(item.get(key))[:19].replace("T", " ")
 
+  def count(key, legacy):
+    return item[key] if item.get(key) is not None else item.get(legacy)
+
+  def description(key, limit, empty):
+    if key not in item:
+      return ""
+    text = value(item[key])
+    if not text:
+      return empty
+    # Ограничиваем до HTML-экранирования, чтобы не обрезать сущности Telegram.
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
   parts = [f"📦 <b>Товар</b> <code>#{escape(item['id'][:8])}</code>"]
 
   def section(title, fields):
-    rows = [f"{label} <b>{name}:</b> {escape(value(raw))}"
-            for label, name, raw in fields if value(raw)]
+    rows = [f"{label} <b>{name}:</b> {escape(value(raw)) or 'нет данных'}"
+            for label, name, raw in fields]
     if rows:
       parts.append(title + "\n<blockquote>" + "\n".join(rows) + "</blockquote>")
 
@@ -320,18 +330,20 @@ def format_lot_card(item, info, status):
       ("🏷", "Статус", status),
       ("🎮", "Игра", (item.get("game") or {}).get("name")),
       ("📦", "Категория", (item.get("category") or {}).get("name")),
-      ("📄", "Описание", value(item.get("description"))[:1200]),
+      ("📄", "Описание", description("description", 1200, "не указано")),
   ])
   section("⚙️ <b>Детали товара</b>", [
-      ("🛒", "Продаж", item.get("salesCount")),
+      ("🛒", "Продаж", count("dealsCounter", "salesCount")),
       ("🚀", "Приоритет", item.get("priority")),
-      ("👁", "Просмотры", item.get("viewsCount")),
+      ("👁", "Просмотры", count("viewsCounter", "viewsCount")),
       ("📅", "Создан", date("createdAt")),
       ("🛠", "Обновлён", date("updatedAt")),
   ])
   section("📂 <b>Поля товара</b>", [
-      ("🔹", "Комментарий", value(item.get("comment"))[:300]),
+      ("🔹", "Комментарий", description("comment", 300, "не указан")),
   ])
+  if item.get("_details_unavailable"):
+    parts.append("ℹ️ Показаны данные из списка. Нажмите «Обновить», чтобы загрузить подробности.")
   return "\n\n".join(parts)
 
 
@@ -348,23 +360,22 @@ async def render_single_lot(
     item = await api.get_item_by_id(item_id, force_refresh=force_refresh)
   except Exception as e:
     if _is_rate_limit_error(e):
-      await call.answer(
-          "⏳ Playerok временно ограничил запросы (429). Подожди 15–30 сек.",
-          show_alert=True,
-      )
-      return
-    await call.answer(f"❌ Ошибка: {str(e)[:120]}", show_alert=True)
-    return
+      return await call.message.answer("⏳ Лимит запросов Playerok. Попробуйте через 30 секунд.")
+    return await call.message.answer("Не удалось загрузить товар с Playerok. Попробуйте позже.")
 
-  if not item:
-    return await call.answer(
-        "Лот не найден или его статус изменился", show_alert=True
-    )
+  if not item or item.get("id") != item_id or item.get("__typename") in ("ForeignItem", "ForeignItemProfile"):
+    return await call.message.answer("Лот не найден или его статус изменился.")
 
-  try:
-    info = await api.get_account_info()
-  except Exception:
-    info = {}
+  item = await get_lot_details(api, item)
+  seller = item.get("user") or {}
+  info = {"username": seller.get("username"), "rating": seller.get("rating"),
+          "reviewsCount": seller.get("testimonialCounter")}
+  if any(v is None for v in info.values()):
+    try:
+      account = await api.get_account_info()
+      info = {k: account.get(k) if v is None else v for k, v in info.items()}
+    except Exception:
+      pass
 
   st = (item.get("status") or "").upper()
   st_map = {
@@ -376,6 +387,10 @@ async def render_single_lot(
       "DECLINED": "⛔ Отклонён",
       "BLOCKED": "⛔ Заблокирован",
       "PENDING": "🔍 На модерации",
+      "PENDING_MODERATION": "🔍 На модерации",
+      "PENDING_APPROVAL": "🔍 Ожидает одобрения",
+      "DISCONTINUED": "📦 Снят с продажи",
+      "DRAFT": "📄 Черновик",
   }
   st_label = st_map.get(st, st)
   slug = item.get("slug") or item["id"]
@@ -393,7 +408,7 @@ async def render_single_lot(
         text="📦 Снять с продажи (в архив)",
         callback_data=f"lot:act:unpub:{item_id}:{category}:{page}",
     )
-  elif st in ("SOLD", "ARCHIVE", "CLOSED", "EXPIRED"):
+  elif st in ("SOLD", "ARCHIVE", "CLOSED", "EXPIRED", "DISCONTINUED"):
     kb.button(
         text="♻️ Выставить заново",
         callback_data=f"lot:act:pub:{item_id}:{category}:{page}",
@@ -416,14 +431,19 @@ async def render_single_lot(
 
 @router.callback_query(F.data.startswith("lot:view:"))
 async def cb_lot_view(call: types.CallbackQuery, api, pm):
+  if not await is_user_authorized(call.from_user.id):
+    return await call.answer("Нет доступа", show_alert=True)
   _, _, item_id, category, page_str = call.data.split(":")
+  await call.answer()
   await render_single_lot(call, api, item_id, category, int(page_str), pm)
 
 
 @router.callback_query(F.data.startswith("lot:refresh:"))
 async def cb_lot_refresh(call: types.CallbackQuery, api, pm):
+  if not await is_user_authorized(call.from_user.id):
+    return await call.answer("Нет доступа", show_alert=True)
   _, _, item_id, category, page_str = call.data.split(":")
-  await call.answer("Обновляю товар...")
+  await call.answer("Обновляю товар…")
   await render_single_lot(
       call, api, item_id, category, int(page_str), pm, force_refresh=True
   )
@@ -554,15 +574,19 @@ async def cb_lot_action(call: types.CallbackQuery, api, pm):
   page = int(page_str)
   if action == "bump":
     return await _request_bump(call, api, item_id)
+  if not await is_user_authorized(call.from_user.id):
+    return await call.answer("Нет доступа", show_alert=True)
   try:
     if action == "unpub":
-      await api.unpublish_item(item_id)
+      if not await api.unpublish_item(item_id):
+        return await call.answer("Playerok не подтвердил снятие товара.", show_alert=True)
       await call.answer("📦 Лот снят с продажи!", show_alert=True)
       category = "completed"
       page = 0
     elif action == "pub":
-      await api.publish_item(item_id)
-      await call.answer("♻️ Лот выставлен заново!", show_alert=True)
+      if not await api.publish_item(item_id):
+        return await call.answer("Playerok не подтвердил публикацию товара.", show_alert=True)
+      await call.answer("♻️ Playerok принял товар на публикацию.", show_alert=True)
       category = "active"
       page = 0
     await render_single_lot(
@@ -575,4 +599,10 @@ async def cb_lot_action(call: types.CallbackQuery, api, pm):
           show_alert=True,
       )
     else:
-      await call.answer(f"❌ Ошибка: {str(e)[:120]}", show_alert=True)
+      if "Бесплатный тариф недоступен" in str(e):
+        return await call.answer(
+            "Бесплатный тариф недоступен. Выберите тариф на Playerok.", show_alert=True
+        )
+      await call.answer(
+          "Не удалось проверить результат. Обновите карточку товара перед повтором.", show_alert=True
+      )

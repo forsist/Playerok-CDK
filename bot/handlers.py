@@ -125,6 +125,8 @@ async def cb_toggles_menu(call: types.CallbackQuery):
 
 @router.callback_query(F.data.startswith("toggle:"))
 async def cb_toggle(call: types.CallbackQuery):
+    if not call.message or call.message.chat.type != "private" or not await is_user_authorized(call.from_user.id):
+        return await call.answer("Нет доступа", show_alert=True)
     key = call.data.split(":")[1]
     state = await toggle_setting(key)
     await call.answer("🟢 Включено" if state else "🔴 Выключено")

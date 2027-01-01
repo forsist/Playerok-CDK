@@ -467,6 +467,10 @@ class PlayerokAPI:
             self._record_error(operation, err_msg, is_fatal=True)
           raise RuntimeError(err_msg)
 
+        if resp.status_code == 429:
+          self._record_error(operation, "HTTP 429: TOO_MANY_REQUESTS")
+          raise RuntimeError("HTTP 429: TOO_MANY_REQUESTS")
+
         if resp.status_code >= 500:
           err_msg = f"HTTP {resp.status_code}: {resp.text[:300]}"
           self._record_error(operation, err_msg, is_fatal=False)
@@ -553,6 +557,10 @@ class PlayerokAPI:
           if operation == "viewer":
             self._record_error(operation, err_msg, is_fatal=True)
           raise RuntimeError(err_msg)
+
+        if resp.status_code == 429:
+          self._record_error(operation, "HTTP 429: TOO_MANY_REQUESTS")
+          raise RuntimeError("HTTP 429: TOO_MANY_REQUESTS")
 
         if resp.status_code >= 500:
           err_msg = f"HTTP {resp.status_code}: {resp.text[:300]}"
@@ -681,6 +689,7 @@ class PlayerokAPI:
       items(filter: $filter, pagination: $pagination) {
         edges { node { ... on MyItemProfile {
           id slug priority status name price rawPrice statusExpirationDate
+          quantity { stock }
           attachment(showForbiddenImage: $showForbiddenImage) { id url }
           user { id username rating testimonialCounter }
           game { name } category { name } createdAt approvalDate
@@ -692,7 +701,7 @@ class PlayerokAPI:
   _TARIFFS_QUERY = """
     query itemPriorityStatuses($itemId: UUID, $price: NonNegativeFloat!) {
       itemPriorityStatuses(itemId: $itemId, price: $price) {
-        id price name type period priceRange { min max }
+        id price name type
       }
     }"""
 
@@ -708,7 +717,7 @@ class PlayerokAPI:
         self._plain_operations.add(name)
     return await self._gql(name, query, variables)
 
-  async def get_all_lots_detailed(self, force_refresh: bool = False) -> dict:
+  async def get_all_lots_detailed(self, force_refresh: bool = False, *, relist_only: bool = False) -> dict:
     now = time.monotonic()
     if (
         not force_refresh
@@ -731,7 +740,10 @@ class PlayerokAPI:
       }
       seen_ids = set()
 
-      for statuses in self.STATUS_BATCHES:
+      # An expiry check needs only expired lots and reactivated ones. In
+      # particular, do not page through the full sale history every 3 minutes.
+      batches = (["EXPIRED"], ["APPROVED"]) if relist_only else self.STATUS_BATCHES
+      for statuses in batches:
         cursor = None
         while True:
           pagination: Dict[str, Any] = {"first": 16}
@@ -790,8 +802,9 @@ class PlayerokAPI:
             break
           cursor = page_info["endCursor"]
 
-      self._lots_cache = grouped
-      self._lots_cache_ts = now
+      if not relist_only:
+        self._lots_cache = grouped
+        self._lots_cache_ts = now
       return grouped
     except RuntimeError as e:
       if (
@@ -820,8 +833,19 @@ class PlayerokAPI:
           return it
     return None
 
+  async def get_item_by_slug(self, slug: str) -> Optional[dict]:
+    """The ID in a sale may belong to a snapshot. Only accept the seller's live listing."""
+    data = await _fetch_item(self, slug=slug)
+    node = (data or {}).get("item") or {}
+    if not node.get("id") or node.get("slug") != slug or node.get("__typename") != "MyItem":
+      return None
+    owner = (node.get("user") or {}).get("id")
+    if self.my_user_id and owner != self.my_user_id:
+      return None
+    return node
+
   async def get_item_priority_statuses(
-      self, item_id: str, item_price: int | str
+      self, item_id: str, item_price: int | float | str
   ) -> List[dict]:
     data = await self._read_query(
         "itemPriorityStatuses", self.ITEM_PRIORITY_STATUSES_HASH, self._TARIFFS_QUERY,
@@ -889,12 +913,12 @@ class PlayerokAPI:
       if not item or item.get("status") in ("APPROVED", "ACTIVE", "PENDING_MODERATION", "PENDING_APPROVAL"):
         raise RuntimeError("Не удалось проверить товар.")
       statuses = await self.get_item_priority_statuses(item_id, item.get("price") or item.get("rawPrice"))
-      # A button without a price confirmation can only publish for free.
+      # Callers without an explicit offer have not approved a charge.
       priority_status_id = next((t.get("id") for t in statuses
-                                 if t.get("id") and t.get("price") in (0, "0", "0.0", "0.00")
+                                 if isinstance(t, dict) and t.get("id") and t.get("price") in (0, "0", "0.0", "0.00")
                                  and not isinstance(t.get("price"), bool)), None)
       if not priority_status_id:
-        raise RuntimeError("Бесплатный тариф недоступен. Выберите тариф на Playerok.")
+        raise RuntimeError("Выберите тариф и подтвердите стоимость публикации в карточке товара.")
 
     query = """
         mutation publishItem($input: PublishItemInput!) {
@@ -963,7 +987,7 @@ class PlayerokAPI:
     id status direction hasProblem createdAt
     props { confirmationRestriction }
     quantity { quantity totalMinor }
-    item { id name price }
+    item { id slug name price ... on MyItem { priority } }
     chat { id }
     user { id username }
     logs { event createdAt user { role } }

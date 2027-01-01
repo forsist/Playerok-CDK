@@ -16,6 +16,11 @@ from core.database import (
 from bot.states import FeatureKeywordWizard, SettingsWizard
 
 router = Router()
+RELIST_TARIFFS = {
+    "playerok": ("Как на Playerok", "Для премиум-лотов бот сохраняет «Премиум». Для остальных выбирает самый дешёвый тариф."),
+    "premium": ("Только Премиум", "Бот выставляет все выбранные товары только по тарифу «Премиум»."),
+    "cheapest": ("Самый дешёвый", "Бот выбирает самый дешёвый доступный тариф для всех товаров."),
+}
 
 
 async def _authorized(event):
@@ -70,6 +75,7 @@ async def show_feature_menu(target: types.Message, feature: str, is_edit: bool =
         exp_on = await get_setting("relist_expired") == "1"
         f_mode = await get_setting("relist_filter_mode")
         max_cost = await get_setting("max_relist_cost")
+        tariff, explanation = RELIST_TARIFFS.get(await get_setting("relist_tariff"), RELIST_TARIFFS["playerok"])
         kw_list = await get_keyword_list("relist")
 
         list_label = "🚫 Исключения" if f_mode == "all" else "✅ Включённые"
@@ -78,6 +84,7 @@ async def show_feature_menu(target: types.Message, feature: str, is_edit: bool =
         kb.button(text=f"Истекшие: {'🟢 Включено' if exp_on else '🔴 Выключено'}", callback_data="feat:exp:relist")
         kb.button(text=f"Восстанавливать: {'Все товары' if f_mode == 'all' else 'Указанные товары'}", callback_data="feat:fmode:relist")
         kb.button(text=f"{list_label} ({len(kw_list)} шт.)", callback_data="feat:kwlist:relist")
+        kb.button(text=f"⭐ Тариф: {tariff}", callback_data="feat:tariff:relist")
         kb.button(text=f"💰 Лимит цены: {max_cost} ₽ (изменить)", callback_data="set:relist_limit")
         kb.button(text="🔙 В главное меню", callback_data="menu:main")
         kb.adjust(1)
@@ -87,8 +94,9 @@ async def show_feature_menu(target: types.Message, feature: str, is_edit: bool =
             f"🔘 <b>Статус:</b> {'🟢 Включено' if enabled else '🔴 Выключено'}\n"
             f"⌛ <b>Истекшие:</b> {'🟢 Включено' if exp_on else '🔴 Выключено'}\n"
             f"📦 <b>Восстанавливать:</b> {'Все товары (кроме исключений)' if f_mode == 'all' else 'Только указанные товары'}\n"
+            f"⭐ <b>Тариф:</b> {tariff}\n"
             f"💰 <b>Лимит за одну публикацию:</b> <code>{escape(max_cost)} ₽</code>\n\n"
-            "Бот выбирает самый дешёвый доступный тариф. При лимите 0 ₽ публикация только бесплатная."
+            f"{explanation} При лимите 0 ₽ платная публикация отключена."
             + ("\n\n⚠️ Добавьте ключевые слова или выберите «Все товары»."
                if f_mode == "selected" and not kw_list else "")
         )
@@ -131,6 +139,33 @@ async def cb_feature_toggle(call: types.CallbackQuery):
     state = await toggle_setting(key_map[feature])
     await call.answer("🟢 Включено" if state else "🔴 Выключено")
     await show_feature_menu(call.message, feature, is_edit=True)
+
+
+@router.callback_query(F.data == "feat:tariff:relist")
+async def cb_relist_tariff(call: types.CallbackQuery):
+    current = await get_setting("relist_tariff")
+    kb = InlineKeyboardBuilder()
+    for mode, (title, _) in RELIST_TARIFFS.items():
+        kb.button(text=("✅ " if mode == current else "") + title, callback_data=f"relist:tariff:{mode}")
+    kb.button(text="🔙 Назад", callback_data="feat:relist")
+    kb.adjust(1)
+    await call.answer()
+    await call.message.edit_text(
+        "⭐ <b>Тариф автовыставления</b>\n\n"
+        + "\n\n".join(f"<b>{title}</b>\n{description}" for title, description in RELIST_TARIFFS.values())
+        + "\n\nЛимит цены действует для любого тарифа.",
+        reply_markup=kb.as_markup(), parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data.startswith("relist:tariff:"))
+async def cb_select_relist_tariff(call: types.CallbackQuery):
+    mode = call.data.split(":")[-1]
+    if mode not in RELIST_TARIFFS:
+        return await call.answer("Неизвестный тариф", show_alert=True)
+    await set_setting("relist_tariff", mode)
+    await call.answer("Тариф сохранён")
+    await show_feature_menu(call.message, "relist")
 
 
 @router.callback_query(F.data == "feat:exp:relist")

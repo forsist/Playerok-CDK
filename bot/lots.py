@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from html import escape
-from time import monotonic
+from time import monotonic, time
 
 from aiogram import F, Router, types
 from aiogram.exceptions import TelegramBadRequest
@@ -12,11 +12,16 @@ from bot.keyboards import build_main_menu
 from bot.states import LotSearchState
 from core.database import is_user_authorized
 from core.lot_details import get_lot_details
+from core.relist import (
+    PublicationCheckError, PublicationOffer, check_availability, publication_item,
+    publication_offers, reserve_manual_publication,
+)
 from core.utils import STATUS_ICON_MAP, short_text
 
 router = Router()
 LOTS_PER_PAGE = 10
-BUMP_TTL = 300
+CONFIRM_TTL = 300
+RELISTABLE = {"SOLD", "ARCHIVE", "CLOSED", "EXPIRED", "DISCONTINUED"}
 
 
 @dataclass(frozen=True)
@@ -408,7 +413,7 @@ async def render_single_lot(
         text="📦 Снять с продажи (в архив)",
         callback_data=f"lot:act:unpub:{item_id}:{category}:{page}",
     )
-  elif st in ("SOLD", "ARCHIVE", "CLOSED", "EXPIRED", "DISCONTINUED"):
+  elif st in RELISTABLE:
     kb.button(
         text="♻️ Выставить заново",
         callback_data=f"lot:act:pub:{item_id}:{category}:{page}",
@@ -489,7 +494,7 @@ async def _send_bump_prompt(call, item_id, offer):
     if pending.expires <= now:
       del _bump_prompts[key]
   _bump_prompts[item_id] = _BumpPrompt(
-      offer, call.from_user.id, prompt.chat.id, prompt.message_id, now + BUMP_TTL,
+      offer, call.from_user.id, prompt.chat.id, prompt.message_id, now + CONFIRM_TTL,
   )
 
 
@@ -568,6 +573,126 @@ async def cb_bump_decision(call: types.CallbackQuery, api):
     _bump_busy.discard(item_id)
 
 
+@dataclass(frozen=True)
+class _PublicationPrompt:
+  name: str
+  status: str
+  offers: dict[str, PublicationOffer]
+  user_id: int
+  chat_id: int
+  message_id: int
+  expires: float
+  requested_at: float
+
+
+_publication_prompts: dict[str, _PublicationPrompt] = {}
+_publication_busy: set[str] = set()
+
+
+async def _publication_options(api, item_id):
+  item = await publication_item(api, item_id)
+  if item.get("status") not in RELISTABLE:
+    raise PublicationCheckError("Статус лота изменился. Обновите карточку товара.")
+  check_availability(item)
+  return item, await publication_offers(api, item)
+
+
+async def _publication_prompt(call, item, offers, requested_at):
+  item_id = item["id"]
+  name = item.get("name") or item_id
+  kb = InlineKeyboardBuilder()
+  for kind in ("PREMIUM", "DEFAULT"):
+    if kind in offers:
+      offer = offers[kind]
+      amount = f"{offer.cost:.2f} ₽".replace(".", ",")
+      kb.button(text=f"Выставить · {offer.label} · {amount}", callback_data=f"lot:pub:{kind}:{item_id}")
+  kb.button(text="❌ Отмена", callback_data=f"lot:pub:cancel:{item_id}")
+  kb.adjust(1)
+  prompt = await call.message.answer(
+      f"♻️ <b>Выставить товар заново?</b>\n\n📦 {escape(name)}\n\n"
+      "Нажмите на тариф, чтобы подтвердить публикацию. Указанная сумма спишется с баланса Playerok.\n"
+      "<i>Подтверждение действует 5 минут.</i>",
+      reply_markup=kb.as_markup(), parse_mode="HTML",
+  )
+  now = monotonic()
+  for key, pending in list(_publication_prompts.items()):
+    if pending.expires <= now:
+      del _publication_prompts[key]
+  _publication_prompts[item_id] = _PublicationPrompt(
+      name, item["status"], offers, call.from_user.id, prompt.chat.id, prompt.message_id,
+      now + CONFIRM_TTL, requested_at,
+  )
+
+
+async def _request_publication(call, api, item_id):
+  if item_id in _publication_busy:
+    return await call.answer("Запрос уже обрабатывается")
+  _publication_busy.add(item_id)
+  try:
+    await call.answer("Проверяю тарифы Playerok…")
+    requested_at = time()
+    try:
+      item, offers = await _publication_options(api, item_id)
+    except PublicationCheckError as exc:
+      return await call.message.answer(str(exc))
+    await _publication_prompt(call, item, offers, requested_at)
+  finally:
+    _publication_busy.discard(item_id)
+
+
+@router.callback_query(F.data.startswith("lot:pub:"))
+async def cb_publication_decision(call: types.CallbackQuery, api):
+  _, _, decision, item_id = call.data.split(":", 3)
+  if not await is_user_authorized(call.from_user.id):
+    return await call.answer("Нет доступа", show_alert=True)
+  if item_id in _publication_busy:
+    return await call.answer("Запрос уже обрабатывается")
+  pending = _publication_prompts.get(item_id)
+  if (not pending or pending.chat_id != call.message.chat.id
+      or pending.message_id != call.message.message_id or pending.expires <= monotonic()
+      or (decision != "cancel" and decision not in pending.offers)):
+    return await call.answer("Откройте «Выставить заново» в карточке товара ещё раз.", show_alert=True)
+  if pending.user_id != call.from_user.id:
+    return await call.answer("Решение может принять только автор запроса.", show_alert=True)
+  del _publication_prompts[item_id]
+  if decision == "cancel":
+    await call.answer()
+    return await _safe_edit_text(call.message, "Публикация отменена.")
+
+  _publication_busy.add(item_id)
+  try:
+    await call.answer()
+    await _safe_edit_text(call.message, "⏳ Проверяю товар и стоимость публикации…")
+    requested_at = time()
+    try:
+      item, offers = await _publication_options(api, item_id)
+    except PublicationCheckError as exc:
+      return await _safe_edit_text(call.message, f"{exc} Запрос на публикацию не отправлен.")
+    offer = pending.offers[decision]
+    if (offer != offers.get(decision) or (item.get("name") or item_id) != pending.name
+        or item["status"] != pending.status or pending.expires <= monotonic()):
+      await _safe_edit_text(call.message, "Условия изменились или время вышло. Подтвердите заново.")
+      return await _publication_prompt(call, item, offers, requested_at)
+    if not await reserve_manual_publication(item_id, item.get("slug") or None, pending.requested_at):
+      return await _safe_edit_text(call.message, "Автовыставление уже обработало этот лот или ещё выполняется. Проверьте карточку.")
+    try:
+      result = await api.publish_item(item_id, priority_status_id=offer.priority_id)
+    except Exception:
+      result = False
+    if not result:
+      return await _safe_edit_text(
+          call.message, "⚠️ Playerok не подтвердил публикацию. Проверьте лот и баланс перед повтором."
+      )
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔄 Обновить карточку", callback_data=f"lot:refresh:{item_id}:active:0")
+    await _safe_edit_text(
+        call.message, f"✅ Playerok принял товар на публикацию.\n\n📦 {escape(pending.name)}\n"
+        f"Тариф «{offer.label}» — <b>{offer.cost} ₽</b>", reply_markup=kb.as_markup(),
+    )
+  finally:
+    _publication_busy.discard(item_id)
+
+
 @router.callback_query(F.data.startswith("lot:act:"))
 async def cb_lot_action(call: types.CallbackQuery, api, pm):
   _, _, action, item_id, category, page_str = call.data.split(":")
@@ -576,18 +701,14 @@ async def cb_lot_action(call: types.CallbackQuery, api, pm):
     return await _request_bump(call, api, item_id)
   if not await is_user_authorized(call.from_user.id):
     return await call.answer("Нет доступа", show_alert=True)
+  if action == "pub":
+    return await _request_publication(call, api, item_id)
   try:
     if action == "unpub":
       if not await api.unpublish_item(item_id):
         return await call.answer("Playerok не подтвердил снятие товара.", show_alert=True)
       await call.answer("📦 Лот снят с продажи!", show_alert=True)
       category = "completed"
-      page = 0
-    elif action == "pub":
-      if not await api.publish_item(item_id):
-        return await call.answer("Playerok не подтвердил публикацию товара.", show_alert=True)
-      await call.answer("♻️ Playerok принял товар на публикацию.", show_alert=True)
-      category = "active"
       page = 0
     await render_single_lot(
         call, api, item_id, category, page, pm, force_refresh=True
@@ -599,10 +720,6 @@ async def cb_lot_action(call: types.CallbackQuery, api, pm):
           show_alert=True,
       )
     else:
-      if "Бесплатный тариф недоступен" in str(e):
-        return await call.answer(
-            "Бесплатный тариф недоступен. Выберите тариф на Playerok.", show_alert=True
-        )
       await call.answer(
           "Не удалось проверить результат. Обновите карточку товара перед повтором.", show_alert=True
       )

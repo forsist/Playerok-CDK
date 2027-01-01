@@ -28,6 +28,7 @@ DEFAULT_SETTINGS = {
     "auto_relist": "0",
     "relist_expired": "1",
     "relist_filter_mode": "all",      # all | selected
+    "relist_tariff": "playerok",      # playerok | premium | cheapest
     "max_relist_cost": "0",
 
     # Автоподтверждение
@@ -135,6 +136,9 @@ async def init_db():
                 reason TEXT DEFAULT ''
             )
         """)
+        columns = await (await db.execute("PRAGMA table_info(relist_queue)")).fetchall()
+        if not any(row[1] == "lot_slug" for row in columns):
+            await db.execute("ALTER TABLE relist_queue ADD COLUMN lot_slug TEXT")
         await db.execute("CREATE INDEX IF NOT EXISTS relist_due ON relist_queue(state,retry_at)")
 
         await db.execute("""

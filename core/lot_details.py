@@ -7,8 +7,8 @@ log = logging.getLogger(__name__)
 # Операция item из playerokapi/_queries.py. Данные выдачи (dataFields) в карточку не попадают.
 ITEM_HASH = "1cdb4b335f6c119db77883451f41cef83fc449f79f021627f27b76ec49203487"
 ITEM_QUERY = """
-query item($id: UUID!) {
-  item(id: $id) {
+query item($id: UUID, $slug: String) {
+  item(id: $id, slug: $slug) {
     __typename id slug name description price rawPrice status comment
     quantity { stock }
     category { name }
@@ -23,10 +23,10 @@ query item($id: UUID!) {
 """
 
 
-async def _fetch_item(api, item_id):
+async def _fetch_item(api, item_id=None, *, slug=None):
     return await api._read_query(
         "item", ITEM_HASH, ITEM_QUERY,
-        {"id": item_id, "slug": None, "hasSupportAccess": False, "showForbiddenImage": True},
+        {"id": item_id, "slug": slug, "hasSupportAccess": False, "showForbiddenImage": True},
         "/products/[slug]",
     )
 
